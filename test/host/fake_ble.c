@@ -39,6 +39,8 @@ static bc2_status_t f_start(void *ctx, uint8_t set_id, const bc2_set_params_t *p
     if (c != NULL) {
         c->mfr_id = p->mfr_id;
         c->flags = p->flags;
+        c->chan_map = p->chan_map;
+        c->interval_spread = p->interval_spread;
         c->data_len = p->data_len;
         memcpy(c->data, p->data, p->data_len);
     }

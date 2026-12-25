@@ -35,7 +35,7 @@ static void test_no_session(void)
 static void test_unknown_and_reserved_types(void)
 {
     fake_env_t env;
-    const uint8_t types[] = {0x00, 0x03, 0x15, 0x20, 0x2F, BC2_RESERVED_GATT_REQ_FIRST, 0x40,
+    const uint8_t types[] = {0x00, 0x03, 0x15, 0x23, 0x2F, BC2_RESERVED_GATT_REQ_FIRST, 0x40,
                              BC2_RESERVED_GATT_REQ_LAST, BC2_RESERVED_GATT_RSP_FIRST,
                              BC2_RESERVED_GATT_RSP_LAST, BC2_RESERVED_GATT_EVT_FIRST,
                              BC2_RESERVED_GATT_EVT_LAST, BC2_MSG_ACK, BC2_MSG_READ_RSP, 0xFF};

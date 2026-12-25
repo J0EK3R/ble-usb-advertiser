@@ -15,7 +15,7 @@ with the Android app.
   and transmit power.
 - **Plug and play:** no driver is needed on Windows 10/11, and BC2 finds the stick automatically.
 - **Scanner and GATT:** the stick also scans and connects to BLE devices (LEGO hubs, MouldKing DIY, ...), several
-  at the same time, so BC2 can use GATT devices without a Windows Bluetooth adapter (firmware 0.2.0).
+  at the same time, so BC2 can use GATT devices without a Windows Bluetooth adapter (firmware 0.2.0; 0.3.0 adds the statistics and tuning requests of protocol 1.2).
 - **Safety:** everything stops when BC2 disappears (keep-alive timeout) or when the button on the stick
   is pressed: advertising sets, scan and GATT links.
 - **Status LED:** shows booting, waiting for a host, connected, advertising, timeout and error.

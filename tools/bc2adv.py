@@ -29,13 +29,18 @@ import time
 SOF = 0xB2
 MIN_LEN, MAX_LEN, MAX_PAYLOAD = 2, 62, 60
 FRAME_TIMEOUT_S = 0.2
-PROTO_MAJOR, PROTO_MINOR = 1, 1
+PROTO_MAJOR, PROTO_MINOR = 1, 2
 MAGIC = b"BC2ADV"
 USB_VID, USB_PID = 0x303A, 0x1001  # fixed identity of the ESP32-S3 USB Serial/JTAG peripheral
 
 MSG_HELLO, MSG_PING = 0x01, 0x02
 MSG_SET_START, MSG_SET_UPDATE, MSG_SET_STOP, MSG_STOP_ALL, MSG_GET_STATUS = 0x10, 0x11, 0x12, 0x13, 0x14
 MSG_ACK, MSG_HELLO_RSP, MSG_PONG, MSG_SET_STATUS_RSP = 0x80, 0x81, 0x82, 0x83
+# Protocol 1.2: statistics and tuning (docs/protocol.md section 20)
+MSG_GET_STATS, MSG_GET_TUNING, MSG_SET_TUNING, MSG_STATS_RSP = 0x20, 0x21, 0x22, 0xA2
+TUNE_KEYS = {"chan_map": 1, "interval_spread": 2, "update_mode": 3}
+STATS_FIELDS = ("uptime_ms", "frames_rx", "parse_errors", "set_starts", "set_updates", "ble_errors",
+                "update_us_last", "update_us_max", "update_us_total", "gatt_drops")
 MSG_EVT_SET_STOPPED, MSG_EVT_BUTTON, MSG_EVT_TIMEOUT = 0xE0, 0xE1, 0xE2
 # Protocol 1.1: scanning and GATT central
 (MSG_SCAN_START, MSG_SCAN_STOP, MSG_CONNECT, MSG_DISCONNECT, MSG_DISCOVER, MSG_READ, MSG_WRITE,
@@ -67,6 +72,29 @@ def crc16(data, crc=0xFFFF):
         for _ in range(8):
             crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
     return crc
+
+
+def stats_payload(reset=False):
+    """GET_STATS payload: `reset u8`."""
+    return bytes([1 if reset else 0])
+
+
+def parse_stats(payload):
+    """Decode a STATS_RSP payload (ten u32, see STATS_FIELDS) into a dict."""
+    if len(payload) < 4 * len(STATS_FIELDS):
+        raise ValueError("STATS_RSP too short")
+    return dict(zip(STATS_FIELDS, struct.unpack("<%dI" % len(STATS_FIELDS), payload[:4 * len(STATS_FIELDS)])))
+
+
+def tuning_payload(key, value=None):
+    """GET_TUNING (`key u8`) or SET_TUNING (`key u8, value i32 LE`) payload; key is a name or a number."""
+    key = TUNE_KEYS.get(key, key)
+    return bytes([key]) if value is None else struct.pack("<Bi", key, value)
+
+
+def parse_tuning(extra):
+    """Decode the ACK extra of GET_TUNING / SET_TUNING into (key, value)."""
+    return struct.unpack("<Bi", extra[:5])
 
 
 class Frame:
@@ -523,6 +551,32 @@ def cmd_hello(args):
     try:
         for key, value in caps.items():
             print("%-20s %s" % (key, value))
+    finally:
+        link.close()
+
+
+def cmd_stats(args):
+    link, _ = open_link(args)
+    try:
+        frame, _ = link.request(MSG_GET_STATS, stats_payload(args.reset))
+        if frame.type != MSG_STATS_RSP:
+            raise DeviceError("firmware without protocol 1.2 (answer 0x%02X)" % frame.type)
+        for key, value in parse_stats(frame.payload).items():
+            print("%-18s %d" % (key, value))
+    finally:
+        link.close()
+
+
+def cmd_tuning(args):
+    link, _ = open_link(args)
+    try:
+        for name in ([args.key] if args.key else sorted(TUNE_KEYS, key=TUNE_KEYS.get)):
+            value = None if args.value is None else int(args.value, 0)
+            if value is not None:
+                extra, _ = link.command(MSG_SET_TUNING, tuning_payload(name, value))
+            else:
+                extra, _ = link.command(MSG_GET_TUNING, tuning_payload(name))
+            print("%-16s %d" % (name, parse_tuning(extra)[1]))
     finally:
         link.close()
 
@@ -1156,6 +1210,13 @@ def build_parser():
     hold.add_argument("--seconds", type=float, default=0, help="0 = until Ctrl-C")
     hold.add_argument("--no-stop", action="store_true", help="skip STOP_ALL, test the keep-alive timeout")
     hold.set_defaults(func=cmd_hold)
+    stats = sub.add_parser("stats", help="protocol 1.2: read the firmware counters")
+    stats.add_argument("--reset", action="store_true", help="zero the counters after reading")
+    stats.set_defaults(func=cmd_stats)
+    tuning = sub.add_parser("tuning", help="protocol 1.2: read or change tuning values (volatile)")
+    tuning.add_argument("key", nargs="?", choices=sorted(TUNE_KEYS), help="default: read all")
+    tuning.add_argument("value", nargs="?", help="new value; omit to read")
+    tuning.set_defaults(func=cmd_tuning)
     sub.add_parser("shell").set_defaults(func=cmd_shell)
     bench = sub.add_parser("bench")
     bench.add_argument("--set", type=int, default=0)

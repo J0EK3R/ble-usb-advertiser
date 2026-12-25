@@ -21,10 +21,10 @@ extern "C" {
 /* ------------------------------------------------------------------------- */
 
 #define BC2_PROTO_MAJOR 1      /**< Incompatible protocol changes bump this. */
-#define BC2_PROTO_MINOR 1      /**< Additive protocol changes bump this (1.1 = GATT central, docs/protocol.md 13+). */
+#define BC2_PROTO_MINOR 2      /**< Additive protocol changes bump this (1.1 = GATT central, docs/protocol.md 13+; 1.2 = statistics and tuning, section 20). */
 #define BC2_FW_MAJOR 0         /**< Firmware version reported in HELLO_RSP. */
-#define BC2_FW_MINOR 2
-#define BC2_FW_PATCH 2
+#define BC2_FW_MINOR 3
+#define BC2_FW_PATCH 0
 
 /* ------------------------------------------------------------------------- */
 /* Framing constants                                                          */
@@ -80,10 +80,14 @@ typedef enum {
     BC2_MSG_SET_STOP = 0x12,
     BC2_MSG_STOP_ALL = 0x13,
     BC2_MSG_GET_STATUS = 0x14,
+    BC2_MSG_GET_STATS = 0x20,         /**< protocol 1.2: read (and optionally reset) the counters */
+    BC2_MSG_GET_TUNING = 0x21,        /**< protocol 1.2: read one tuning value */
+    BC2_MSG_SET_TUNING = 0x22,        /**< protocol 1.2: change one tuning value */
     BC2_MSG_ACK = 0x80,
     BC2_MSG_HELLO_RSP = 0x81,
     BC2_MSG_PONG = 0x82,
     BC2_MSG_SET_STATUS_RSP = 0x83,
+    BC2_MSG_STATS_RSP = 0xA2,         /**< protocol 1.2: answer to GET_STATS */
     BC2_MSG_EVT_SET_STOPPED = 0xE0,
     BC2_MSG_EVT_BUTTON = 0xE1,
     BC2_MSG_EVT_TIMEOUT = 0xE2
@@ -96,7 +100,7 @@ typedef enum {
  */
 #define BC2_RESERVED_GATT_REQ_FIRST 0x3Bu   /**< host->device, still reserved (0x30-0x3A are used). */
 #define BC2_RESERVED_GATT_REQ_LAST 0x4Fu
-#define BC2_RESERVED_GATT_RSP_FIRST 0xA2u   /**< device->host responses, still reserved (0xA0-0xA1 used). */
+#define BC2_RESERVED_GATT_RSP_FIRST 0xA3u   /**< device->host responses, still reserved (0xA0-0xA2 used). */
 #define BC2_RESERVED_GATT_RSP_LAST 0xBFu
 #define BC2_RESERVED_GATT_EVT_FIRST 0xC9u   /**< device->host events, still reserved (0xC0-0xC8 used). */
 #define BC2_RESERVED_GATT_EVT_LAST 0xDFu
@@ -304,6 +308,50 @@ typedef struct {
     uint8_t data_len;
     const uint8_t *data;
 } bc2_set_status_t;
+
+/** Tuning keys of protocol 1.2 (SET_TUNING / GET_TUNING). All values are volatile: HELLO restores the defaults. */
+typedef enum {
+    BC2_TUNE_CHAN_MAP = 1,          /**< advertising channels of sets started afterwards: bit0 = 37, bit1 = 38, bit2 = 39; 1..7, default 7 */
+    BC2_TUNE_INTERVAL_SPREAD = 2,   /**< sets started afterwards use interval_max = interval + spread (0.625 ms units); 0..1024, default 0 */
+    BC2_TUNE_UPDATE_MODE = 3        /**< 0 = change the data of the running set in place (default), 1 = stop and start the set again on every SET_UPDATE */
+} bc2_tune_key_t;
+
+#define BC2_TUNE_CHAN_MAP_DEFAULT 7u
+#define BC2_TUNE_SPREAD_MAX 1024u
+
+/** Values of the tuning keys; the all-defaults state is {7, 0, 0}. */
+typedef struct {
+    uint8_t chan_map;
+    uint16_t interval_spread;
+    uint8_t update_mode;
+} bc2_tuning_t;
+
+/** Content of STATS_RSP: counters since HELLO (or the last reset), 40 bytes on the wire. */
+typedef struct {
+    uint32_t uptime_ms;
+    uint32_t frames_rx;             /**< valid frames received */
+    uint32_t parse_errors;          /**< corrupt frames (does not wrap at 16 bit like PONG) */
+    uint32_t set_starts;            /**< accepted SET_START */
+    uint32_t set_updates;           /**< accepted SET_UPDATE */
+    uint32_t ble_errors;            /**< SET_START / SET_UPDATE that failed in the BLE adapter */
+    uint32_t update_us_last;        /**< processing time of the last accepted SET_UPDATE */
+    uint32_t update_us_max;         /**< longest processing time since the counters started */
+    uint32_t update_us_total;       /**< sum of all processing times (average = total / set_updates) */
+    uint32_t gatt_drops;            /**< scan reports and notifications dropped (sum of both 16 bit totals) */
+} bc2_stats_t;
+
+/** Build STATS_RSP. */
+void bc2_encode_stats(bc2_frame_t *out, uint8_t seq, const bc2_stats_t *stats);
+/** GET_STATS payload: `reset u8` (0 or 1). */
+bc2_status_t bc2_decode_get_stats(const bc2_frame_t *f, bool *reset);
+/** GET_TUNING payload: `key u8`. */
+bc2_status_t bc2_decode_get_tuning(const bc2_frame_t *f, uint8_t *key);
+/** SET_TUNING payload: `key u8, value i32 little endian`. */
+bc2_status_t bc2_decode_set_tuning(const bc2_frame_t *f, uint8_t *key, int32_t *value);
+/** Range check of one tuning value; BC2_ERR_BAD_PARAM for an unknown key or an out of range value. */
+bc2_status_t bc2_tuning_apply(bc2_tuning_t *tuning, uint8_t key, int32_t value);
+/** Read one tuning value; BC2_ERR_BAD_PARAM for an unknown key. */
+bc2_status_t bc2_tuning_get(const bc2_tuning_t *tuning, uint8_t key, int32_t *value);
 
 /** Build ACK(orig_type, status, extra). @return false if @p extra_len is too large. */
 bool bc2_encode_ack(bc2_frame_t *out, uint8_t seq, uint8_t orig_type, uint8_t status,

@@ -231,3 +231,92 @@ void bc2_encode_evt_timeout(bc2_frame_t *out, uint16_t timeout_ms)
     put_u16(out->payload, timeout_ms);
     out->len = 2;
 }
+
+/* ---- protocol 1.2: statistics and tuning ---- */
+
+void bc2_encode_stats(bc2_frame_t *out, uint8_t seq, const bc2_stats_t *stats)
+{
+    frame_begin(out, BC2_MSG_STATS_RSP, seq);
+    const uint32_t fields[10] = {stats->uptime_ms, stats->frames_rx, stats->parse_errors, stats->set_starts,
+                                 stats->set_updates, stats->ble_errors, stats->update_us_last,
+                                 stats->update_us_max, stats->update_us_total, stats->gatt_drops};
+    for (unsigned i = 0; i < 10; i++) {
+        put_u32(&out->payload[i * 4u], fields[i]);
+    }
+    out->len = 40;
+}
+
+bc2_status_t bc2_decode_get_stats(const bc2_frame_t *f, bool *reset)
+{
+    if (f->len != 1) {
+        return BC2_ERR_BAD_LENGTH;
+    }
+    if (f->payload[0] > 1) {
+        return BC2_ERR_BAD_PARAM;
+    }
+    *reset = f->payload[0] == 1;
+    return BC2_OK;
+}
+
+bc2_status_t bc2_decode_get_tuning(const bc2_frame_t *f, uint8_t *key)
+{
+    if (f->len != 1) {
+        return BC2_ERR_BAD_LENGTH;
+    }
+    *key = f->payload[0];
+    return BC2_OK;
+}
+
+bc2_status_t bc2_decode_set_tuning(const bc2_frame_t *f, uint8_t *key, int32_t *value)
+{
+    if (f->len != 5) {
+        return BC2_ERR_BAD_LENGTH;
+    }
+    *key = f->payload[0];
+    *value = (int32_t)((uint32_t)f->payload[1] | ((uint32_t)f->payload[2] << 8) |
+                       ((uint32_t)f->payload[3] << 16) | ((uint32_t)f->payload[4] << 24));
+    return BC2_OK;
+}
+
+bc2_status_t bc2_tuning_apply(bc2_tuning_t *tuning, uint8_t key, int32_t value)
+{
+    switch (key) {
+    case BC2_TUNE_CHAN_MAP:
+        if (value < 1 || value > 7) {
+            return BC2_ERR_BAD_PARAM;
+        }
+        tuning->chan_map = (uint8_t)value;
+        return BC2_OK;
+    case BC2_TUNE_INTERVAL_SPREAD:
+        if (value < 0 || value > (int32_t)BC2_TUNE_SPREAD_MAX) {
+            return BC2_ERR_BAD_PARAM;
+        }
+        tuning->interval_spread = (uint16_t)value;
+        return BC2_OK;
+    case BC2_TUNE_UPDATE_MODE:
+        if (value < 0 || value > 1) {
+            return BC2_ERR_BAD_PARAM;
+        }
+        tuning->update_mode = (uint8_t)value;
+        return BC2_OK;
+    default:
+        return BC2_ERR_BAD_PARAM;
+    }
+}
+
+bc2_status_t bc2_tuning_get(const bc2_tuning_t *tuning, uint8_t key, int32_t *value)
+{
+    switch (key) {
+    case BC2_TUNE_CHAN_MAP:
+        *value = tuning->chan_map;
+        return BC2_OK;
+    case BC2_TUNE_INTERVAL_SPREAD:
+        *value = tuning->interval_spread;
+        return BC2_OK;
+    case BC2_TUNE_UPDATE_MODE:
+        *value = tuning->update_mode;
+        return BC2_OK;
+    default:
+        return BC2_ERR_BAD_PARAM;
+    }
+}

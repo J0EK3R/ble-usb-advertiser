@@ -25,6 +25,8 @@ typedef struct {
     uint8_t data_len;
     uint8_t data[32];
     uint8_t flags;
+    uint8_t chan_map;               /**< tuning values the core handed to start() */
+    uint16_t interval_spread;
 } fake_call_t;
 
 #define FAKE_MAX_GCALLS 128

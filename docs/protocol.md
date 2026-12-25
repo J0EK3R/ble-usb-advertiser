@@ -1,10 +1,11 @@
-# BC2 USB BLE Advertiser - Serial Protocol 1.1
+# BC2 USB BLE Advertiser - Serial Protocol 1.2
 
 This document is the contract between the stick firmware and the BrickController2 (BC2) host
 implementation. Protocol **1.0** (sections 1-12) covers advertising, protocol **1.1** (sections 13-19)
 adds the BLE scanner and GATT central (connect, discover, read, write, subscribe). 1.1 is purely
 additive: a 1.0 host works unchanged. **Protocol 1.1 is frozen**: task 010 (BC2 side) is implemented
-against this document.
+against this document. Protocol **1.2** (sections 20-22) adds statistics and volatile tuning values for
+measuring and optimising the radio behaviour; it is additive as well.
 
 The reference implementations are `components/bc2_protocol` (C) and `tools/bc2adv.py` (Python); both
 are tested against the golden vectors in sections 10 and 18.
@@ -14,7 +15,7 @@ Contents: 1 Transport, 2 Frame format, 3 Message types, 4 Requests, 5 Responses 
 10 Golden vectors, 11 Notes for the BC2 host implementation (advertising), 12 Verified telegram sizes,
 13 GATT overview and capabilities, 14 GATT requests, 15 GATT responses, 16 GATT events,
 17 Flow control, safety and radio scheduling, 18 Golden vectors 1.1, 19 Notes for the BC2 host
-implementation (GATT).
+implementation (GATT), 20 Statistics and tuning (1.2), 21 Golden vectors 1.2, 22 Notes for hosts (1.2).
 
 ## 1. Transport
 
@@ -67,12 +68,14 @@ A frame with a bad CRC is never answered (its SEQ cannot be trusted).
 | 0x12 | SET_STOP | H->D | Stop one set. |
 | 0x13 | STOP_ALL | H->D | Stop all sets. |
 | 0x14 | GET_STATUS | H->D | Query the device summary or one set. |
+| 0x20-0x22 | GET_STATS, GET_TUNING, SET_TUNING | H->D | Protocol 1.2: counters and tuning (section 20). |
 | 0x30-0x3A | SCAN_START ... SET_FAILSAFE | H->D | Protocol 1.1: scanner and GATT central requests (section 14). |
 | 0x80 | ACK | D->H | Generic response (original type, status, optional extra bytes). |
 | 0x81 | HELLO_RSP | D->H | Capabilities. |
 | 0x82 | PONG | D->H | Response to PING and to GET_STATUS(0xFF). |
 | 0x83 | SET_STATUS_RSP | D->H | Response to GET_STATUS(set_id). |
 | 0xA0-0xA1 | READ_RSP, GATT_STATUS_RSP | D->H | Protocol 1.1 responses (section 15). |
+| 0xA2 | STATS_RSP | D->H | Protocol 1.2 response to GET_STATS (section 20). |
 | 0xC0-0xC8 | EVT_NOTIFY ... EVT_DROPPED | D->H | Protocol 1.1 asynchronous events (section 16). |
 | 0xE0 | EVT_SET_STOPPED | D->H | A set ended without a host request. |
 | 0xE1 | EVT_BUTTON | D->H | Button pressed, all sets were stopped. |
@@ -88,11 +91,13 @@ what is supported.
 
 | Range | Direction | Use |
 |-------|-----------|-----|
-| 0x20 - 0x2F | H->D | reserved: future advertising / device management requests |
+| 0x20 - 0x22 | H->D | **protocol 1.2: GET_STATS, GET_TUNING, SET_TUNING (section 20)** |
+| 0x23 - 0x2F | H->D | reserved: future advertising / device management requests |
 | 0x30 - 0x3A | H->D | **protocol 1.1: scanner and GATT central requests (section 14)** |
 | 0x3B - 0x4F | H->D | reserved: further GATT requests |
 | 0xA0 - 0xA1 | D->H | **protocol 1.1: responses to GATT requests (section 15)** |
-| 0xA2 - 0xBF | D->H | reserved |
+| 0xA2 | D->H | **protocol 1.2: STATS_RSP (section 20)** |
+| 0xA3 - 0xBF | D->H | reserved |
 | 0xC0 - 0xC8 | D->H | **protocol 1.1: asynchronous GATT events (section 16)** |
 | 0xC9 - 0xDF | D->H | reserved |
 | 0xE3 - 0xEF | D->H | future device events |
@@ -604,3 +609,66 @@ implementation; they are checked byte-exact by `test/host/test_gatt_codec.c` (C)
   write with SET_FAILSAFE after connecting. Per-device stop frames: DUPLO train hub one write of
   `08 00 81 00 11 51 00 00` to its characteristic, MouldKing DIY the 18 byte neutral frame, WeDo 2.0 two writes
   (`01 01 01 00`, `02 01 01 00`); whether these hubs need it is a hardware question (`verification.md` G10).
+
+# Protocol 1.2: statistics and tuning
+
+## 20. Statistics and tuning
+
+Added for measuring the radio path from the host and for tuning it without reflashing. A host checks
+`proto_minor >= 2` in HELLO_RSP; a 1.0 / 1.1 firmware answers all three request types with
+`ACK(orig_type, UNKNOWN_CMD)`, so a host can always try. All requests need a session
+(`NO_SESSION` otherwise). Neither the counters nor the tuning values influence the safety behaviour
+(section 7) and none is stored in flash: **HELLO zeroes the counters and restores all defaults.**
+
+### GET_STATS (0x20) - `reset u8`
+
+`reset` = 0 (read) or 1 (read, then zero the counters); other values answer `BAD_PARAM`. Response
+**STATS_RSP (0xA2)**, 40 bytes, ten `u32` little endian in this order:
+
+| Field | Meaning |
+|-------|---------|
+| uptime_ms | milliseconds since boot |
+| frames_rx | valid frames received (any type) |
+| parse_errors | corrupt frames (the PONG field is only 16 bit) |
+| set_starts | accepted SET_START |
+| set_updates | accepted SET_UPDATE |
+| ble_errors | SET_START / SET_UPDATE that failed in the BLE controller |
+| update_us_last | processing time of the last accepted SET_UPDATE (same value as in its ACK) |
+| update_us_max | longest processing time of a SET_UPDATE since the counters started |
+| update_us_total | sum of all processing times; average = `update_us_total / set_updates` |
+| gatt_drops | scan reports and notifications dropped (sum of both 16 bit totals of GATT_STATUS_RSP) |
+
+### GET_TUNING (0x21) - `key u8` and SET_TUNING (0x22) - `key u8, value i32`
+
+Both answer `ACK(orig_type, OK, key u8, value i32)` with the current (GET) or applied (SET) value; an unknown
+key or an out of range value answers `BAD_PARAM` and changes nothing. Wrong payload length: `BAD_LENGTH`.
+
+| Key | Name | Range (default) | Effect |
+|-----|------|-----------------|--------|
+| 1 | CHAN_MAP | 1..7 (7) | Advertising channels of sets **started afterwards**: bit0 = 37, bit1 = 38, bit2 = 39. Running sets keep their channels. |
+| 2 | INTERVAL_SPREAD | 0..1024 (0) | Sets started afterwards advertise with `interval_min = interval`, `interval_max = interval + spread` (0.625 ms units, capped at 16384); the controller may pick any interval in between. 0 = fixed interval. |
+| 3 | UPDATE_MODE | 0..1 (0) | 0: SET_UPDATE changes the data of the running set in place. 1: SET_UPDATE stops the set and starts it again with the new data and the parameters of the original SET_START (about a controller that refuses in-place changes); a failed restart drops the set (`EVT_SET_STOPPED` is not sent, the ACK carries the error). |
+
+## 21. Golden vectors 1.2
+
+The frames were produced with `tools/bc2adv.py` from hand-written payloads and are checked byte-exact by
+`test/host/test_tuning.c` and `tools/tests/test_tuning_framing.py`.
+
+| Frame | Bytes |
+|-------|-------|
+| GET_STATS seq 23, read | `B2 03 20 17 00 3E 03` |
+| GET_STATS seq 24, read and reset | `B2 03 20 18 01 21 03` |
+| GET_TUNING seq 25, CHAN_MAP | `B2 03 21 19 01 20 07` |
+| SET_TUNING seq 26, CHAN_MAP = 6 | `B2 07 22 1A 01 06 00 00 00 7D E9` |
+| SET_TUNING seq 27, INTERVAL_SPREAD = 40 | `B2 07 22 1B 02 28 00 00 00 1B D7` |
+| ACK seq 26 for SET_TUNING: OK, key 1, value 6 | `B2 09 80 1A 22 00 01 06 00 00 00 90 54` |
+| STATS_RSP seq 23: uptime 120000 ms, 5000 frames, 2 parse errors, 3 starts, 4800 updates, 1 BLE error, last 610 / max 1210 / total 2928000 us, 0 drops | `B2 2A A2 17 C0 D4 01 00 88 13 00 00 02 00 00 00 03 00 00 00 C0 12 00 00 01 00 00 00 62 02 00 00 BA 04 00 00 80 AD 2C 00 00 00 00 00 B8 25` |
+
+## 22. Notes for hosts (1.2)
+
+- Statistics are cheap (one frame); read them with `reset = 1` between experiments so every measurement
+  starts at zero. The processing time only covers the stick (USB frame in until the ACK is built); the
+  round trip on the host adds the USB and driver latency.
+- Change one tuning value per experiment and re-start the sets afterwards (keys 1 and 2 apply to new sets).
+  Because everything is volatile a reflash is never needed to go back: send HELLO.
+- A host that reconnects (HELLO) must apply its tuning values again.

@@ -32,7 +32,7 @@ target_link_libraries(bc2_core PUBLIC bc2_protocol)
 target_compile_options(bc2_core PRIVATE -Wall -Wextra -Werror -Wconversion)
 
 add_executable(bc2_tests
-    test_main.c test_crc.c test_framer.c test_codec.c test_gatt_codec.c test_txq.c test_scanfilter.c test_gatt_core.c test_core.c fake_ble.c)
+    test_main.c test_crc.c test_framer.c test_codec.c test_gatt_codec.c test_txq.c test_scanfilter.c test_gatt_core.c test_core.c test_tuning.c fake_ble.c)
 target_link_libraries(bc2_tests PRIVATE bc2_core bc2_txq bc2_scanfilter)
 target_compile_options(bc2_tests PRIVATE -Wall -Wextra -Werror)
 

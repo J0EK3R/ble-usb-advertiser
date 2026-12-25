@@ -37,6 +37,8 @@ typedef struct {
     uint16_t mfr_id;          /**< manufacturer id (company identifier) */
     uint8_t data_len;         /**< raw data bytes */
     const uint8_t *data;      /**< raw data bytes (manufacturer specific payload) */
+    uint8_t chan_map;         /**< advertising channels (tuning, 1..7; 0 is treated as 7) */
+    uint16_t interval_spread; /**< interval_max = interval + spread, 0.625 ms units (tuning) */
 } bc2_set_params_t;
 
 /** BLE adapter operations (implemented by bc2_ble on the device, by a fake in the tests). */
@@ -110,6 +112,8 @@ typedef struct {
     uint32_t activity_until_ms;
     bool activity_active;
     uint16_t seen_parse_errors;    /**< parse error counter value already reported to the LED */
+    bc2_tuning_t tuning;           /**< protocol 1.2 tuning values, defaults after HELLO */
+    bc2_stats_t stats;             /**< protocol 1.2 counters, zeroed by HELLO */
 } bc2_core_t;
 
 /**

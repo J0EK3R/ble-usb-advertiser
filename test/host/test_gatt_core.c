@@ -98,9 +98,9 @@ static void test_hello_capabilities(void)
         fake_hello(&env, 1000);
         ASSERT_TRUE(fake_out_frame(&env, 0, &fr));
         ASSERT_EQ(32, fr.len);
-        ASSERT_EQ(1, fr.payload[8]);                       /* proto minor */
-        ASSERT_EQ(2, fr.payload[10]);                      /* fw minor 0.2.x */
-        ASSERT_EQ(2, fr.payload[11]);                      /* fw patch 0.2.2 */
+        ASSERT_EQ(BC2_PROTO_MINOR, fr.payload[8]);                       /* proto minor */
+        ASSERT_EQ(BC2_FW_MINOR, fr.payload[10]);           /* fw minor */
+        ASSERT_EQ(BC2_FW_PATCH, fr.payload[11]);                      /* fw patch 0.2.2 */
         ASSERT_EQ(7, fr.payload[27]);                      /* scan | central | failsafe */
         ASSERT_EQ(MAXES[i], fr.payload[28]);
         ASSERT_EQ(56, fr.payload[29]);
