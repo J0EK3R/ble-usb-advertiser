@@ -376,6 +376,13 @@ static bc2_status_t op_update(void *ctx, uint8_t id, uint16_t mfr_id, const uint
         fallback_used = true;
         /* Fallback: some controllers refuse changes while enabled -> stop, set data, start. */
         s_fallback_updates++;
+        if (max_events > 0) {
+            /* Re-arm the slot: ADV_COMPLETE may already have cleared it (shaper not drained yet). Without
+             * this the restarted, event-limited lane would end in restart_instance() and run unlimited. */
+            portENTER_CRITICAL(&s_mux);
+            s_inst[id].slot = s_inst[id].active;
+            portEXIT_CRITICAL(&s_mux);
+        }
         rc = ble_gap_ext_adv_stop(id);
         if (rc == 0 || rc == BLE_HS_EALREADY) {
             rc = ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len));
