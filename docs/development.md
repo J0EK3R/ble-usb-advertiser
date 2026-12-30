@@ -5,7 +5,7 @@
 ```
 main/                       app_main: wiring, tasks, button
 components/bc2_protocol/    pure C: CRC, framer, codec, AD data builder, GATT codecs (host tested)
-components/bc2_core/        pure C: session state machine, safety rules, GATT logic (bc2_gatt.c)  (host tested with fakes)
+components/bc2_core/        pure C: session state machine, safety rules, GATT logic (bc2_gatt.c), advertising shaper (bc2_shaper.c)  (host tested with fakes)
 components/bc2_txq/         pure C: TX frame queue with drop classes      (host tested)
 components/bc2_scanfilter/  pure C: scan report filter, address type cache (host tested)
 components/bc2_ble/         NimBLE adapters: extended advertising (bc2_ble.c), scanner + GATT central (bc2_gatt_nimble.c)

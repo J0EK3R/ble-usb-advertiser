@@ -12,7 +12,8 @@ with the Android app.
 
 - **Fast advertising:** a payload change of a running set is on air within milliseconds.
 - **Several devices at once:** up to 5 simultaneous advertising sets, each with its own data, interval
-  and transmit power.
+  and transmit power. With firmware 0.4.0 (protocol 1.3) up to 16 virtual sets are time-shared over the 5 sets
+  (the shaper), changed data and stops first, every value confirmed on air.
 - **Plug and play:** no driver is needed on Windows 10/11, and BC2 finds the stick automatically.
 - **Scanner and GATT:** the stick also scans and connects to BLE devices (LEGO hubs, MouldKing DIY, ...), several
   at the same time, so BC2 can use GATT devices without a Windows Bluetooth adapter (firmware 0.2.0; 0.3.0 adds the statistics and tuning requests of protocol 1.2).
