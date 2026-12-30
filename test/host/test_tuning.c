@@ -108,7 +108,7 @@ static void test_tuning_validation(void)
     fake_init(&env);
     fake_hello(&env, 1000);
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, 0, 1));            /* unknown keys */
-    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, 4, 1));
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, 9, 1));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_CHAN_MAP, 0));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_CHAN_MAP, 8));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_INTERVAL_SPREAD, -1));

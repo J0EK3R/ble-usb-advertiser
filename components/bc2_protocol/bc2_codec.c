@@ -179,6 +179,12 @@ void bc2_encode_hello_rsp(bc2_frame_t *out, uint8_t seq, const bc2_hello_rsp_t *
     p[30] = rsp->max_scan_data;
     p[31] = rsp->failsafe_slots;
     out->len = BC2_HELLO_RSP_LEN;
+    if (rsp->extended) {                                   /* protocol 1.3 shaper block, only for 1.3 hosts */
+        p[32] = rsp->shaper_flags;
+        p[33] = rsp->max_virtual_sets;
+        p[34] = rsp->physical_sets;
+        out->len = BC2_HELLO_RSP_LEN_EXT;
+    }
 }
 
 void bc2_encode_pong(bc2_frame_t *out, uint8_t seq, const bc2_pong_t *pong)
@@ -243,7 +249,15 @@ void bc2_encode_stats(bc2_frame_t *out, uint8_t seq, const bc2_stats_t *stats)
     for (unsigned i = 0; i < 10; i++) {
         put_u32(&out->payload[i * 4u], fields[i]);
     }
-    out->len = 40;
+    out->len = BC2_STATS_RSP_LEN;
+    if (stats->extended) {                                 /* protocol 1.3: five shaper counters follow gatt_drops */
+        const uint32_t ext[5] = {stats->shaper_slots, stats->shaper_completes, stats->shaper_slot_timeouts,
+                                 stats->shaper_gap_ms_max, stats->shaper_stop_late};
+        for (unsigned i = 0; i < 5; i++) {
+            put_u32(&out->payload[BC2_STATS_RSP_LEN + i * 4u], ext[i]);
+        }
+        out->len = BC2_STATS_RSP_LEN_EXT;
+    }
 }
 
 bc2_status_t bc2_decode_get_stats(const bc2_frame_t *f, bool *reset)
@@ -278,6 +292,19 @@ bc2_status_t bc2_decode_set_tuning(const bc2_frame_t *f, uint8_t *key, int32_t *
     return BC2_OK;
 }
 
+bc2_tuning_t bc2_tuning_defaults(void)
+{
+    return (bc2_tuning_t){.chan_map = BC2_TUNE_CHAN_MAP_DEFAULT, .shaper_mode = BC2_TUNE_SHAPER_MODE_DEFAULT,
+                          .slot_events = BC2_TUNE_SLOT_EVENTS_DEFAULT, .min_sends = BC2_TUNE_MIN_SENDS_DEFAULT,
+                          .max_age_ms = BC2_TUNE_MAX_AGE_DEFAULT};
+}
+
+/** True if @p value lies in [lo, hi]. */
+static bool in_range(int32_t value, int32_t lo, int32_t hi)
+{
+    return value >= lo && value <= hi;
+}
+
 bc2_status_t bc2_tuning_apply(bc2_tuning_t *tuning, uint8_t key, int32_t value)
 {
     switch (key) {
@@ -299,7 +326,31 @@ bc2_status_t bc2_tuning_apply(bc2_tuning_t *tuning, uint8_t key, int32_t value)
         }
         tuning->update_mode = (uint8_t)value;
         return BC2_OK;
-    default:
+    case BC2_TUNE_SHAPER_MODE:
+        if (!in_range(value, 0, 2)) {
+            return BC2_ERR_BAD_PARAM;
+        }
+        tuning->shaper_mode = (uint8_t)value;
+        return BC2_OK;
+    case BC2_TUNE_SLOT_EVENTS:
+        if (!in_range(value, 1, 8)) {
+            return BC2_ERR_BAD_PARAM;
+        }
+        tuning->slot_events = (uint8_t)value;
+        return BC2_OK;
+    case BC2_TUNE_MIN_SENDS:
+        if (!in_range(value, 1, 16)) {
+            return BC2_ERR_BAD_PARAM;
+        }
+        tuning->min_sends = (uint8_t)value;
+        return BC2_OK;
+    case BC2_TUNE_MAX_AGE_MS:
+        if (!in_range(value, 50, 5000)) {
+            return BC2_ERR_BAD_PARAM;
+        }
+        tuning->max_age_ms = (uint16_t)value;
+        return BC2_OK;
+    default:                       /* unknown key and the read-only SHAPER_STATE */
         return BC2_ERR_BAD_PARAM;
     }
 }
@@ -315,6 +366,21 @@ bc2_status_t bc2_tuning_get(const bc2_tuning_t *tuning, uint8_t key, int32_t *va
         return BC2_OK;
     case BC2_TUNE_UPDATE_MODE:
         *value = tuning->update_mode;
+        return BC2_OK;
+    case BC2_TUNE_SHAPER_MODE:
+        *value = tuning->shaper_mode;
+        return BC2_OK;
+    case BC2_TUNE_SLOT_EVENTS:
+        *value = tuning->slot_events;
+        return BC2_OK;
+    case BC2_TUNE_MIN_SENDS:
+        *value = tuning->min_sends;
+        return BC2_OK;
+    case BC2_TUNE_MAX_AGE_MS:
+        *value = tuning->max_age_ms;
+        return BC2_OK;
+    case BC2_TUNE_SHAPER_STATE:
+        *value = tuning->shaper_state;
         return BC2_OK;
     default:
         return BC2_ERR_BAD_PARAM;
