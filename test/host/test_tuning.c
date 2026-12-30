@@ -21,6 +21,27 @@ static const uint8_t GV_STATS_RSP[] = {0xB2, 0x2A, 0xA2, 0x17, 0xC0, 0xD4, 0x01,
                                        0x01, 0x00, 0x00, 0x00, 0x62, 0x02, 0x00, 0x00, 0xBA, 0x04, 0x00, 0x00,
                                        0x80, 0xAD, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB8, 0x25};
 
+/* Golden vectors 1.3 (generated with tools/bc2adv.py, listed in docs/protocol.md section 26) */
+static const uint8_t GV13_HELLO[] = {0xB2, 0x06, 0x01, 0x1C, 0x01, 0x03, 0xE8, 0x03, 0xA6, 0x1C};
+static const uint8_t GV13_HELLO_RSP[] = {0xB2, 0x25, 0x81, 0x1C, 0x42, 0x43, 0x32, 0x41, 0x44, 0x56, 0x00, 0x01, 0x03,
+                                         0x00, 0x04, 0x00, 0x05, 0x18, 0x1B, 0x20, 0x00, 0x00, 0x40, 0xE8, 0x03, 0x24,
+                                         0x0A, 0xBC, 0x11, 0x22, 0x33, 0x07, 0x04, 0x38, 0x1F, 0x04, 0x03, 0x10, 0x05,
+                                         0xE8, 0x2A};
+static const uint8_t GV13_SET_TUNING_MODE[] = {0xB2, 0x07, 0x22, 0x1D, 0x04, 0x02, 0x00, 0x00, 0x00, 0x9A, 0xC8};
+static const uint8_t GV13_SET_TUNING_MIN[] = {0xB2, 0x07, 0x22, 0x1E, 0x06, 0x05, 0x00, 0x00, 0x00, 0xD4, 0x13};
+static const uint8_t GV13_GET_TUNING_STATE[] = {0xB2, 0x03, 0x21, 0x1F, 0x08, 0xAF, 0x3C};
+static const uint8_t GV13_ACK_GET_TUNING_STATE[] = {0xB2, 0x09, 0x80, 0x1F, 0x21, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00,
+                                                    0xFD, 0x3D};
+static const uint8_t GV13_SET_START7[] = {0xB2, 0x12, 0x10, 0x20, 0x07, 0x01, 0x20, 0x00, 0x7F, 0xF0, 0xFF, 0x08,
+                                          0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x4E, 0x2D};
+static const uint8_t GV13_SET_STOP7[] = {0xB2, 0x03, 0x12, 0x21, 0x07, 0x2F, 0x77};
+static const uint8_t GV13_ACK_SET_START7[] = {0xB2, 0x05, 0x80, 0x20, 0x10, 0x00, 0x09, 0xC5, 0x8A};
+static const uint8_t GV13_STATS_RSP[] = {
+    0xB2, 0x3E, 0xA2, 0x22, 0xC0, 0xD4, 0x01, 0x00, 0x88, 0x13, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00,
+    0x00, 0xC0, 0x12, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x62, 0x02, 0x00, 0x00, 0xBA, 0x04, 0x00, 0x00, 0x80, 0xAD,
+    0x2C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x12, 0x00, 0x00, 0xB6, 0x12, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0xA0,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x62, 0x02};
+
 static const uint8_t DATA8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 
 /** Parse a golden vector into a frame. */
@@ -59,6 +80,58 @@ static int set_tuning(fake_env_t *env, uint8_t key, int32_t value)
     const uint32_t v = (uint32_t)value;
     const uint8_t p[5] = {key, (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
     return request(env, BC2_MSG_SET_TUNING, p, 5, &fr) && fr.type == BC2_MSG_ACK ? fr.payload[1] : -1;
+}
+
+/** Feed a golden vector to the core. */
+static void feed(fake_env_t *env, const uint8_t *wire, size_t len)
+{
+    fake_clear(env);
+    bc2_core_on_bytes(&env->core, wire, len, env->now_ms);
+}
+
+/** True if the captured output is exactly the golden frame @p wire. */
+static bool out_is(const fake_env_t *env, const uint8_t *wire, size_t len)
+{
+    return env->out_len == len && memcmp(env->out, wire, len) == 0;
+}
+
+/** Protocol 1.3 golden vectors: decoded, encoded and answered byte-exactly by the core. */
+static void test_golden_13(void)
+{
+    fake_env_t env;
+    memset(&env, 0, sizeof(env));
+    env.feedback = true;                                    /* send feedback offered: shaper_flags = 3 */
+    fake_init(&env);
+    feed(&env, GV13_HELLO, sizeof(GV13_HELLO));
+    ASSERT_TRUE(out_is(&env, GV13_HELLO_RSP, sizeof(GV13_HELLO_RSP)));
+    fake_start(&env, 0, 0xFFF0, DATA8, 8);                  /* a real start teaches the applied tx power (9 dBm) */
+    feed(&env, GV13_SET_TUNING_MODE, sizeof(GV13_SET_TUNING_MODE));
+    feed(&env, GV13_SET_START7, sizeof(GV13_SET_START7));   /* mode 2: shaped, ACK carries the learnt tx */
+    ASSERT_TRUE(out_is(&env, GV13_ACK_SET_START7, sizeof(GV13_ACK_SET_START7)));
+    feed(&env, GV13_GET_TUNING_STATE, sizeof(GV13_GET_TUNING_STATE));
+    ASSERT_TRUE(out_is(&env, GV13_ACK_GET_TUNING_STATE, sizeof(GV13_ACK_GET_TUNING_STATE)));
+    feed(&env, GV13_SET_STOP7, sizeof(GV13_SET_STOP7));     /* deferred stop is acknowledged at once */
+    bc2_frame_t fr;
+    ASSERT_TRUE(fake_out_frame(&env, 0, &fr));
+    ASSERT_EQ(BC2_OK, fr.payload[1]);
+    feed(&env, GV13_SET_TUNING_MIN, sizeof(GV13_SET_TUNING_MIN));
+    ASSERT_TRUE(fake_out_frame(&env, 0, &fr));
+    ASSERT_EQ(BC2_OK, fr.payload[1]);
+
+    bc2_stats_t stats = {.uptime_ms = 120000, .frames_rx = 5000, .parse_errors = 2, .set_starts = 3,
+                         .set_updates = 4800, .ble_errors = 1, .update_us_last = 610, .update_us_max = 1210,
+                         .update_us_total = 2928000, .extended = true, .shaper_slots = 4800, .shaper_completes = 4790,
+                         .shaper_slot_timeouts = 3, .shaper_gap_ms_max = 160, .shaper_stop_late = 0};
+    uint8_t wire[BC2_MAX_FRAME];
+    bc2_encode_stats(&fr, 34, &stats);
+    ASSERT_EQ(sizeof(GV13_STATS_RSP), bc2_frame_encode(&fr, wire, sizeof(wire)));
+    ASSERT_MEM_EQ(GV13_STATS_RSP, wire, sizeof(GV13_STATS_RSP));
+    ASSERT_TRUE(parse_vector(GV13_SET_TUNING_MODE, sizeof(GV13_SET_TUNING_MODE), &fr));
+    uint8_t key = 0;
+    int32_t value = 0;
+    ASSERT_EQ(BC2_OK, bc2_decode_set_tuning(&fr, &key, &value));
+    ASSERT_EQ(BC2_TUNE_SHAPER_MODE, key);
+    ASSERT_EQ(2, value);
 }
 
 /** The request / response codecs are byte-exact. */
@@ -257,6 +330,7 @@ static void test_stats_parse_errors_and_hello(void)
 void run_tuning_tests(void)
 {
     RUN_TEST(test_tuning_golden);
+    RUN_TEST(test_golden_13);
     RUN_TEST(test_tuning_validation);
     RUN_TEST(test_tuning_needs_session);
     RUN_TEST(test_tuning_reaches_adapter_and_hello_resets);
