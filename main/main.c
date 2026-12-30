@@ -4,8 +4,9 @@
  *
  * Tasks:
  *   usb  (prio 6) reads USB bytes and feeds bc2_core
- *   core (prio 5) housekeeping every 20 ms or when the GATT adapter queued an event: keep-alive
- *                 timeout, GATT events and deadlines, async set failures, button
+ *   core (prio 5) housekeeping every 20 ms (5 ms while the shaper time-shares lanes) or when the GATT or
+ *                 BLE adapter queued an event: keep-alive timeout, shaper slots, GATT events and
+ *                 deadlines, async set failures, button
  *   tx   (prio 4) in bc2_usb: writes the queued frames to the USB port (may block on the host)
  *   led  (prio 3) 50 ms LED pattern update
  *   NimBLE host task (created by bc2_ble) runs the BLE callbacks and only queues events
@@ -33,7 +34,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
-/** Longest wait of the core housekeeping task in milliseconds (keep-alive and deadlines are checked at least this often). */
+/** Initial wait of the core housekeeping task; afterwards bc2_core_tick_period_ms() decides (20 ms, 5 ms while shaping). */
 #define CORE_PERIOD_MS 20
 /** Period of the LED task in milliseconds. */
 #define LED_PERIOD_MS 50
@@ -128,7 +129,7 @@ static bool button_pressed_event(uint32_t t_ms)
     return false;
 }
 
-/** Called by the GATT adapter (NimBLE host task) after it queued an event: process it right away. */
+/** Called by the GATT / BLE adapter (NimBLE host task) after it queued an event or a slot completed: process it right away. */
 static void wake_core_task(void)
 {
     if (s_core_task != NULL) {
@@ -141,14 +142,16 @@ static void core_task(void *param)
 {
     (void)param;
     esp_task_wdt_add(NULL);
+    uint32_t period_ms = CORE_PERIOD_MS;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CORE_PERIOD_MS));   /* event wake-up or 20 ms tick */
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(period_ms));        /* event wake-up or periodic tick */
         xSemaphoreTake(s_core_mutex, portMAX_DELAY);
         const uint32_t t = now_ms();
         bc2_core_tick(&s_core, t);
         if (button_pressed_event(t)) {
             bc2_core_on_button(&s_core, t);
         }
+        period_ms = bc2_core_tick_period_ms(&s_core);               /* 5 ms while the shaper hands lanes over */
         xSemaphoreGive(s_core_mutex);
         esp_task_wdt_reset();
     }
@@ -188,6 +191,7 @@ void app_main(void)
     button_init();
 
     bc2_ble_init();
+    bc2_ble_set_wake(wake_core_task);                        /* slot completions wake the core task */
     bc2_usb_init();
     const bc2_gatt_ops_t *gatt_ops = NULL;                   /* NULL: build without GATT */
 #if CONFIG_BC2ADV_ENABLE_GATT
