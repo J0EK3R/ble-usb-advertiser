@@ -193,7 +193,6 @@ static void handle_hello(bc2_core_t *core, const bc2_frame_t *fr, uint32_t now_m
     bc2_gatt_session_reset(&core->gatt, now_ms);        /* links and scan end with the old session */
     stop_all(core, now_ms);                             /* HELLO always starts from silence */
     memset(core->slots, 0, sizeof(core->slots));
-    bc2_shaper_reset(&core->shaper);
     core->framer.parse_errors = 0;
     core->seen_parse_errors = 0;
     core->tuning = bc2_tuning_defaults();               /* tuning is volatile: HELLO restores the defaults */

@@ -450,6 +450,14 @@ bc2_status_t bc2_shaper_update(bc2_shaper_t *s, uint8_t id, uint16_t mfr_id, con
         }
         return BC2_OK;
     }
+    if (v->lane < 0) {
+        /* Direct mode but no lane yet (just left shaped mode, a slot is still finishing): the new data is
+         * used when the set gets its lane. */
+        v->mfr_id = mfr_id;
+        v->data_len = len;
+        memcpy(v->data, data, len);
+        return BC2_OK;
+    }
     const uint8_t lane = (uint8_t)v->lane;
     if (t->update_mode != 1u) {
         const bc2_status_t st = s->ble->update(s->ble->ctx, lane, mfr_id, data, len, rc);

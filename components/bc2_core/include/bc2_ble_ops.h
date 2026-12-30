@@ -31,7 +31,11 @@ typedef struct {
     bool reuse;               /**< protocol 1.3 slots: the instance may keep an identical configuration, only data + start */
 } bc2_set_params_t;
 
-/** BLE adapter operations (implemented by bc2_ble on the device, by a fake in the tests). */
+/**
+ * BLE adapter operations (implemented by bc2_ble on the device, by a fake in the tests).
+ * The @c set_id arguments of start / update / stop / take_failure are LANE numbers (physical advertising
+ * instances 0..max_sets-1); the shaper maps the host's virtual set ids onto them (protocol 1.3).
+ */
 typedef struct {
     void *ctx;                                                        /**< passed to every call */
     bool (*ready)(void *ctx);                                         /**< host synced, sets can be started */
