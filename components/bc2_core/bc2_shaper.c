@@ -121,6 +121,9 @@ static bc2_status_t start_on_lane(bc2_shaper_t *s, uint8_t lane, uint8_t id, boo
     const bc2_status_t st = s->ble->start(s->ble->ctx, lane, &p, &tx, rc != NULL ? rc : &dummy_rc);
     if (st != BC2_OK) {
         l->configured = false;                    /* the adapter removes the instance after a failed start */
+        if (s->lane_fail[lane] < 255u) {
+            s->lane_fail[lane]++;                 /* diagnostics: which lane keeps failing */
+        }
         return st;
     }
     l->configured = true;
@@ -564,6 +567,14 @@ void bc2_shaper_service(bc2_shaper_t *s, const bc2_tuning_t *t, uint32_t now_ms)
     } else {
         assign_direct(s, t, now_ms);
     }
+}
+
+void bc2_shaper_fill_diag(const bc2_shaper_t *s, bc2_diag_t *diag)
+{
+    for (unsigned i = 0; i < BC2_SHAPER_MAX_LANES && i < BC2_DIAG_LANES; i++) {
+        diag->lane_fail[i] = s->lane_fail[i];
+    }
+    diag->lane_resets = s->lane_resets;
 }
 
 bool bc2_shaper_shaped(const bc2_shaper_t *s)

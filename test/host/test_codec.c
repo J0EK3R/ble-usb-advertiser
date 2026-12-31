@@ -257,8 +257,42 @@ static void test_build_adv_data(void)
     ASSERT_EQ(4, bc2_build_adv_data(0x00, 0x1234, NULL, 0, out));     /* empty payload */
 }
 
+/** DIAG_RSP: byte layout of docs/protocol.md section 27 (golden vector shared with tools/tests). */
+static void test_encode_diag(void)
+{
+    bc2_diag_t d;
+    memset(&d, 0, sizeof(d));
+    d.last_op = BC2_DIAG_OP_START;
+    d.last_lane = 3;
+    d.last_rc = 0x0203;
+    d.top[0] = (bc2_diag_rc_t){BC2_DIAG_OP_START, 0x0203, 300};
+    d.top[1] = (bc2_diag_rc_t){BC2_DIAG_OP_REMOVE, 0x0004, 2};
+    d.stale_events = 5;
+    d.heals = 6;
+    d.mbuf_free_min = 17;
+    d.mbuf_alloc_fail = 1;
+    d.connections = 2;
+    d.lane_resets = 9;
+    d.lane_fail[0] = 11;
+    d.lane_fail[15] = 255;
+    bc2_frame_t f;
+    bc2_encode_diag(&f, 7, &d);
+    static const uint8_t expect[BC2_DIAG_RSP_LEN] = {
+        5, 3, 0x03, 0x02,                      /* last op, lane, rc */
+        5, 0x03, 0x02, 0x2C, 0x01,             /* top 0: start, rc 0x0203, 300x */
+        7, 0x04, 0x00, 0x02, 0x00,             /* top 1: remove, rc 4, 2x */
+        0, 0, 0, 0, 0,                         /* top 2 unused */
+        5, 0, 6, 0, 17, 1, 0, 2, 9, 0,         /* stale, heals, mbuf_free_min, mbuf_alloc_fail, connections, lane_resets */
+        11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255};   /* lane_fail[16] */
+    ASSERT_EQ(BC2_MSG_DIAG_RSP, f.type);
+    ASSERT_EQ(7, f.seq);
+    ASSERT_EQ(BC2_DIAG_RSP_LEN, f.len);
+    ASSERT_MEM_EQ(expect, f.payload, BC2_DIAG_RSP_LEN);
+}
+
 void run_codec_tests(void)
 {
+    RUN_TEST(test_encode_diag);
     RUN_TEST(test_build_adv_data);
     RUN_TEST(test_decode_hello);
     RUN_TEST(test_decode_set_start);

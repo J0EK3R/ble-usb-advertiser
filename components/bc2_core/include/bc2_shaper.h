@@ -92,6 +92,8 @@ typedef struct {
     uint8_t rr_next;               /**< round-robin pointer: id after the set that was picked last */
     uint16_t dropped_mask;         /**< virtual sets dropped after repeated failures, not yet reported */
     uint8_t resets;                /**< chip resets requested (a stop failed twice), consumed by the core */
+    uint8_t lane_fail[BC2_SHAPER_MAX_LANES];   /**< diagnostics: failed starts per lane (saturating at 255) */
+    uint16_t lane_resets;          /**< diagnostics: chip resets requested by the lane circuit breaker */
 } bc2_shaper_t;
 
 /** Prepare the shaper; @p ble and @p stats must outlive it. */
@@ -135,6 +137,9 @@ bool bc2_shaper_take_reset(bc2_shaper_t *s);
 
 /** Run the scheduler: completions, deadlines, finished stops, mode switch, lane assignment. Idempotent. */
 void bc2_shaper_service(bc2_shaper_t *s, const bc2_tuning_t *t, uint32_t now_ms);
+
+/** Add the shaper part (per-lane start failures, circuit breaker resets) to the diagnostics. */
+void bc2_shaper_fill_diag(const bc2_shaper_t *s, bc2_diag_t *diag);
 
 /** True in shaped mode. */
 bool bc2_shaper_shaped(const bc2_shaper_t *s);

@@ -68,6 +68,16 @@ static int s_connections;                                    /* currently open (
 static uint8_t s_mac[6];                                     /* Bluetooth MAC, display order */
 static uint32_t s_fallback_updates;                          /* debug: updates needing stop/set/start */
 
+/** Failure statistics of the adapter, reported by GET_DIAG (guarded by s_mux). */
+#define DIAG_TABLE 8u                                        /* distinct (operation, rc) pairs that are counted */
+static struct {
+    uint8_t last_op, last_lane;                              /* the last failed NimBLE call */
+    uint16_t last_rc;
+    struct { uint8_t op; uint16_t rc; uint32_t count; } rc_hist[DIAG_TABLE];
+    uint32_t stale_events, heals, mbuf_alloc_fail;
+    int mbuf_free_min;                                       /* lowest os_msys_num_free() seen, -1 = never sampled */
+} s_diag = {.mbuf_free_min = -1};
+
 /* ------------------------------------------------------------------------- */
 /* Helpers                                                                    */
 /* ------------------------------------------------------------------------- */
@@ -83,10 +93,56 @@ static void report_failure(uint8_t id, uint8_t reason)
     portEXIT_CRITICAL(&s_mux);
 }
 
+/**
+ * Record the result of a NimBLE call that can fail: successes are ignored, a failure becomes the "last failure" and
+ * is counted in a small table of (operation, rc) pairs. Returns @p rc so calls can be wrapped in place.
+ */
+static int note_rc(bc2_diag_op_t op, uint8_t lane, int rc)
+{
+    if (rc == 0) {
+        return rc;
+    }
+    portENTER_CRITICAL(&s_mux);
+    s_diag.last_op = (uint8_t)op;
+    s_diag.last_lane = lane;
+    s_diag.last_rc = (uint16_t)(rc & 0xFFFF);
+    unsigned slot = DIAG_TABLE;                              /* matching entry, else a free one, else the weakest */
+    unsigned weakest = 0;
+    for (unsigned i = 0; i < DIAG_TABLE; i++) {
+        if (s_diag.rc_hist[i].count == 0 || (s_diag.rc_hist[i].op == (uint8_t)op && s_diag.rc_hist[i].rc == s_diag.last_rc)) {
+            slot = i;
+            break;
+        }
+        if (s_diag.rc_hist[i].count < s_diag.rc_hist[weakest].count) {
+            weakest = i;
+        }
+    }
+    if (slot == DIAG_TABLE) {
+        slot = weakest;                                      /* table full: the least frequent pair makes room */
+        s_diag.rc_hist[slot].count = 0;
+    }
+    s_diag.rc_hist[slot].op = (uint8_t)op;
+    s_diag.rc_hist[slot].rc = s_diag.last_rc;
+    s_diag.rc_hist[slot].count++;
+    portEXIT_CRITICAL(&s_mux);
+    return rc;
+}
+
 /** Copy the advertising bytes into a fresh mbuf (ownership passes to the NimBLE call). */
 static struct os_mbuf *make_mbuf(const uint8_t *bytes, size_t len)
 {
+    const int free_now = os_msys_num_free();                 /* diagnostics: low-water mark of the shared pool */
+    portENTER_CRITICAL(&s_mux);
+    if (s_diag.mbuf_free_min < 0 || free_now < s_diag.mbuf_free_min) {
+        s_diag.mbuf_free_min = free_now;
+    }
+    portEXIT_CRITICAL(&s_mux);
     struct os_mbuf *m = os_msys_get_pkthdr((uint16_t)len, 0);
+    if (m == NULL) {
+        portENTER_CRITICAL(&s_mux);
+        s_diag.mbuf_alloc_fail++;
+        portEXIT_CRITICAL(&s_mux);
+    }
     if (m != NULL && len > 0 && os_mbuf_append(m, bytes, (uint16_t)len) != 0) {
         os_mbuf_free_chain(m);
         return NULL;
@@ -123,7 +179,7 @@ static void restart_instance(uint8_t id)
     if (!active) {
         return;                                   /* stopped by the host in the meantime */
     }
-    const int rc = ble_gap_ext_adv_start(id, 0, 0);
+    const int rc = note_rc(BC2_DIAG_OP_RESTART, id, ble_gap_ext_adv_start(id, 0, 0));
     if (rc == 0 || rc == BLE_HS_EALREADY) {
         return;
     }
@@ -149,7 +205,7 @@ static void retry_pending_restarts(void)
         s_inst[id].needs_restart = false;
         portEXIT_CRITICAL(&s_mux);
         if (retry) {
-            const int rc = ble_gap_ext_adv_start(id, 0, 0);
+            const int rc = note_rc(BC2_DIAG_OP_RESTART, id, ble_gap_ext_adv_start(id, 0, 0));
             if (rc != 0 && rc != BLE_HS_EALREADY) {
                 report_failure(id, BC2_STOP_DISCONNECT_FAILED);
             }
@@ -211,7 +267,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 /** Set the (empty) scan response that the controller requires for scannable legacy sets. */
 static int set_empty_scan_response(uint8_t id)
 {
-    return ble_gap_ext_adv_rsp_set_data(id, make_mbuf(NULL, 0));
+    return note_rc(BC2_DIAG_OP_RSP_SET_DATA, id, ble_gap_ext_adv_rsp_set_data(id, make_mbuf(NULL, 0)));
 }
 
 /** Convert a NimBLE return code to the 16 bit value reported to the host. */
@@ -259,7 +315,7 @@ static void abort_start(uint8_t id)
     s_inst[id].slot = false;
     s_inst[id].cfg_valid = false;
     portEXIT_CRITICAL(&s_mux);
-    ble_gap_ext_adv_remove(id);
+    note_rc(BC2_DIAG_OP_REMOVE, id, ble_gap_ext_adv_remove(id));
 }
 
 /** True if the instance is already configured exactly as @p p asks (the reuse decision of a slot). */
@@ -276,12 +332,12 @@ static int configure_instance(uint8_t id, const bc2_set_params_t *p, const uint8
     struct ble_gap_ext_adv_params params = make_params(p);
     ble_addr_t addr;
     make_address(id, &addr);
-    int rc = ble_gap_ext_adv_configure(id, &params, applied_tx, gap_event, (void *)(uintptr_t)id);
+    int rc = note_rc(BC2_DIAG_OP_CONFIGURE, id, ble_gap_ext_adv_configure(id, &params, applied_tx, gap_event, (void *)(uintptr_t)id));
     if (rc == 0) {
-        rc = ble_gap_ext_adv_set_addr(id, &addr);
+        rc = note_rc(BC2_DIAG_OP_SET_ADDR, id, ble_gap_ext_adv_set_addr(id, &addr));
     }
     if (rc == 0) {
-        rc = ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len));
+        rc = note_rc(BC2_DIAG_OP_SET_DATA, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
     }
     if (rc == 0 && params.scannable) {
         rc = set_empty_scan_response(id);
@@ -312,7 +368,7 @@ static bc2_status_t op_start(void *ctx, uint8_t id, const bc2_set_params_t *p, i
     int rc;
     if (reuse) {
         /* Identical configuration of an idle instance: only the data changes (about 2 HCI commands, not 6). */
-        rc = ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len));
+        rc = note_rc(BC2_DIAG_OP_SET_DATA, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
     } else {
         bool had_config;
         portENTER_CRITICAL(&s_mux);
@@ -320,7 +376,7 @@ static bc2_status_t op_start(void *ctx, uint8_t id, const bc2_set_params_t *p, i
         s_inst[id].cfg_valid = false;
         portEXIT_CRITICAL(&s_mux);
         if (had_config) {
-            ble_gap_ext_adv_remove(id);              /* free the old configuration (best effort) */
+            note_rc(BC2_DIAG_OP_REMOVE, id, ble_gap_ext_adv_remove(id));   /* free the old configuration (best effort) */
         }
         rc = configure_instance(id, p, ad, ad_len, applied_tx);
         if (rc == 0) {
@@ -343,7 +399,7 @@ static bc2_status_t op_start(void *ctx, uint8_t id, const bc2_set_params_t *p, i
         s_inst[id].slot = p->max_events > 0;
         s_fail[id].pending = false;
         portEXIT_CRITICAL(&s_mux);
-        rc = ble_gap_ext_adv_start(id, 0, p->max_events);   /* duration 0; max_events 0 = until stopped */
+        rc = note_rc(BC2_DIAG_OP_START, id, ble_gap_ext_adv_start(id, 0, p->max_events));   /* duration 0; max_events 0 = until stopped */
     }
     if (rc != 0) {
         abort_start(id);
@@ -370,7 +426,7 @@ static bc2_status_t op_update(void *ctx, uint8_t id, uint16_t mfr_id, const uint
         return BC2_ERR_PAYLOAD_TOO_LARGE;
     }
     /* Fast path: change the data of the running instance (legal for legacy PDUs). */
-    int rc = ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len));
+    int rc = note_rc(BC2_DIAG_OP_UPDATE_SET_DATA, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
     bool fallback_used = false;
     if (rc != 0) {
         fallback_used = true;
@@ -383,12 +439,12 @@ static bc2_status_t op_update(void *ctx, uint8_t id, uint16_t mfr_id, const uint
             s_inst[id].slot = s_inst[id].active;
             portEXIT_CRITICAL(&s_mux);
         }
-        rc = ble_gap_ext_adv_stop(id);
+        rc = note_rc(BC2_DIAG_OP_STOP, id, ble_gap_ext_adv_stop(id));
         if (rc == 0 || rc == BLE_HS_EALREADY) {
-            rc = ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len));
+            rc = note_rc(BC2_DIAG_OP_UPDATE_FALLBACK, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
         }
         if (rc == 0) {
-            rc = ble_gap_ext_adv_start(id, 0, max_events);   /* a slot stays a slot (no event limit would never end) */
+            rc = note_rc(BC2_DIAG_OP_UPDATE_FALLBACK, id, ble_gap_ext_adv_start(id, 0, max_events));   /* a slot stays a slot (no event limit would never end) */
         }
     }
     if (rc != 0) {
@@ -413,11 +469,11 @@ static bool op_stop(void *ctx, uint8_t id)
     s_inst[id].cfg_valid = false;                    /* the instance is removed below */
     s_done &= ~(1u << id);
     portEXIT_CRITICAL(&s_mux);
-    int rc = ble_gap_ext_adv_stop(id);
+    int rc = note_rc(BC2_DIAG_OP_STOP, id, ble_gap_ext_adv_stop(id));
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         return false;                                /* may still be advertising: core retries / resets */
     }
-    rc = ble_gap_ext_adv_remove(id);                 /* free the instance for new parameters */
+    rc = note_rc(BC2_DIAG_OP_REMOVE, id, ble_gap_ext_adv_remove(id));   /* free the instance for new parameters */
     return rc == 0 || rc == BLE_HS_EALREADY || rc == BLE_HS_ENOENT;
 }
 
@@ -436,6 +492,38 @@ static bool op_take_failure(void *ctx, uint8_t *id, uint8_t *reason)
     }
     portEXIT_CRITICAL(&s_mux);
     return found;
+}
+
+/** Fill the adapter part of GET_DIAG: the three most frequent failures, counters, pool low-water mark, links. */
+static void op_get_diag(void *ctx, bc2_diag_t *out)
+{
+    (void)ctx;
+    portENTER_CRITICAL(&s_mux);
+    out->last_op = s_diag.last_op;
+    out->last_lane = s_diag.last_lane;
+    out->last_rc = s_diag.last_rc;
+    bool used[DIAG_TABLE] = {false};
+    for (unsigned k = 0; k < 3; k++) {                       /* selection of the top three by count */
+        int best = -1;
+        for (unsigned i = 0; i < DIAG_TABLE; i++) {
+            if (!used[i] && s_diag.rc_hist[i].count > 0 &&
+                (best < 0 || s_diag.rc_hist[i].count > s_diag.rc_hist[best].count)) {
+                best = (int)i;
+            }
+        }
+        if (best >= 0) {
+            used[best] = true;
+            out->top[k].op = s_diag.rc_hist[best].op;
+            out->top[k].rc = s_diag.rc_hist[best].rc;
+            out->top[k].count = s_diag.rc_hist[best].count > 0xFFFFu ? 0xFFFFu : (uint16_t)s_diag.rc_hist[best].count;
+        }
+    }
+    out->stale_events = s_diag.stale_events > 0xFFFFu ? 0xFFFFu : (uint16_t)s_diag.stale_events;
+    out->heals = s_diag.heals > 0xFFFFu ? 0xFFFFu : (uint16_t)s_diag.heals;
+    out->mbuf_free_min = s_diag.mbuf_free_min < 0 ? 255u : (s_diag.mbuf_free_min > 254 ? 254u : (uint8_t)s_diag.mbuf_free_min);
+    out->mbuf_alloc_fail = s_diag.mbuf_alloc_fail > 0xFFFFu ? 0xFFFFu : (uint16_t)s_diag.mbuf_alloc_fail;
+    out->connections = s_connections > 255 ? 255u : (uint8_t)s_connections;
+    portEXIT_CRITICAL(&s_mux);
 }
 
 static bool op_take_done(void *ctx, uint8_t *lane)
@@ -501,6 +589,7 @@ const bc2_ble_ops_t *bc2_ble_ops(void)
         .stop = op_stop,
         .take_failure = op_take_failure,
         .take_done = op_take_done,
+        .get_diag = op_get_diag,
     };
     return &ops;
 }

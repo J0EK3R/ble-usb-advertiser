@@ -10,6 +10,7 @@ small command line on top of it:
     shell   interactive prompt with a background keep-alive
     bench   measure update round-trip time and device processing time
     stats, tuning   protocol 1.2/1.3: firmware counters and volatile tuning values
+    diag    firmware 0.4.1: BLE adapter failure diagnostics (GET_DIAG)
     shaper  protocol 1.3: start N virtual sets, update some, print the shaper counters
     fuzz    send garbage / truncated / corrupted frames between valid ones
     scan, connect, discover, read, write, write-cmd, notify, disconnect, gatt-status, failsafe,
@@ -40,6 +41,11 @@ MSG_SET_START, MSG_SET_UPDATE, MSG_SET_STOP, MSG_STOP_ALL, MSG_GET_STATUS = 0x10
 MSG_ACK, MSG_HELLO_RSP, MSG_PONG, MSG_SET_STATUS_RSP = 0x80, 0x81, 0x82, 0x83
 # Protocol 1.2: statistics and tuning (docs/protocol.md section 20)
 MSG_GET_STATS, MSG_GET_TUNING, MSG_SET_TUNING, MSG_STATS_RSP = 0x20, 0x21, 0x22, 0xA2
+# Additive in firmware 0.4.1 (docs/protocol.md section 27): adapter diagnostics
+MSG_GET_DIAG, MSG_DIAG_RSP = 0x23, 0xA3
+DIAG_RSP_LEN, DIAG_LANES = 45, 16
+DIAG_OPS = {0: "none", 1: "configure", 2: "set_addr", 3: "set_data", 4: "rsp_set_data", 5: "start", 6: "stop",
+            7: "remove", 8: "update_set_data", 9: "update_fallback", 10: "restart"}
 # Protocol 1.3: shaper / virtual sets (docs/protocol.md sections 23-26); key 8 is read only
 TUNE_KEYS = {"chan_map": 1, "interval_spread": 2, "update_mode": 3, "shaper_mode": 4, "slot_events": 5,
              "min_sends": 6, "max_age_ms": 7, "shaper_state": 8}
@@ -94,6 +100,36 @@ def parse_stats(payload):
     if len(payload) < 4 * len(fields):
         raise ValueError("STATS_RSP too short")
     return dict(zip(fields, struct.unpack("<%dI" % len(fields), payload[:4 * len(fields)])))
+
+
+def parse_diag(payload):
+    """Decode a DIAG_RSP payload (45 bytes, docs/protocol.md section 27) into a dict.
+
+    `top` is a list of (op name, rc, count) for the used entries, `lane_fail` the 16 per-lane counters."""
+    if len(payload) < DIAG_RSP_LEN:
+        raise ValueError("DIAG_RSP too short")
+    last_op, last_lane, last_rc = struct.unpack_from("<BBH", payload, 0)
+    top = []
+    for i in range(3):
+        op, rc, count = struct.unpack_from("<BHH", payload, 4 + 5 * i)
+        if count:
+            top.append((DIAG_OPS.get(op, str(op)), rc, count))
+    stale, heals, mbuf_min, mbuf_fail, conns, resets = struct.unpack_from("<HHBHBH", payload, 19)
+    return {"last_op": DIAG_OPS.get(last_op, str(last_op)), "last_lane": last_lane, "last_rc": last_rc,
+            "top": top, "stale_events": stale, "heals": heals, "mbuf_free_min": mbuf_min,
+            "mbuf_alloc_fail": mbuf_fail, "connections": conns, "lane_resets": resets,
+            "lane_fail": list(payload[29:29 + DIAG_LANES])}
+
+
+def format_diag(diag):
+    """Multi line text of parse_diag() for `bc2adv diag`."""
+    lines = ["last failure      %s rc=%d lane=%d" % (diag["last_op"], diag["last_rc"], diag["last_lane"])]
+    for op, rc, count in diag["top"]:
+        lines.append("  frequent        %-16s rc=%-6d x%d" % (op, rc, count))
+    for key in ("stale_events", "heals", "mbuf_free_min", "mbuf_alloc_fail", "connections", "lane_resets"):
+        lines.append("%-17s %d" % (key, diag[key]))
+    lines.append("lane_fail         %s" % " ".join(str(v) for v in diag["lane_fail"]))
+    return "\n".join(lines)
 
 
 def tuning_payload(key, value=None):
@@ -578,6 +614,23 @@ def cmd_stats(args):
             print("%-18s %d" % (key, value))
     finally:
         link.close()
+
+
+def cmd_diag(args):
+    """Print the adapter diagnostics (firmware 0.4.1 or newer)."""
+    link, _ = open_link(args)
+    try:
+        print(format_diag(read_diag(link)))
+    finally:
+        link.close()
+
+
+def read_diag(link):
+    """Read DIAG_RSP as a dict; raises DeviceError on a firmware that does not know GET_DIAG."""
+    frame, _ = link.request(MSG_GET_DIAG, b"")
+    if frame.type != MSG_DIAG_RSP:
+        raise DeviceError("firmware without GET_DIAG (needs 0.4.1, answer 0x%02X)" % frame.type)
+    return parse_diag(frame.payload)
 
 
 def cmd_tuning(args):
@@ -1287,6 +1340,8 @@ def build_parser():
     stats = sub.add_parser("stats", help="protocol 1.2: read the firmware counters")
     stats.add_argument("--reset", action="store_true", help="zero the counters after reading")
     stats.set_defaults(func=cmd_stats)
+    diag = sub.add_parser("diag", help="firmware 0.4.1: read the BLE adapter diagnostics (failures, mbuf pool, lanes)")
+    diag.set_defaults(func=cmd_diag)
     tuning = sub.add_parser("tuning", help="protocol 1.2: read or change tuning values (volatile)")
     tuning.add_argument("key", nargs="?", choices=sorted(TUNE_KEYS), help="default: read all")
     tuning.add_argument("value", nargs="?", help="new value; omit to read")

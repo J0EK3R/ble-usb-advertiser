@@ -260,6 +260,30 @@ void bc2_encode_stats(bc2_frame_t *out, uint8_t seq, const bc2_stats_t *stats)
     }
 }
 
+void bc2_encode_diag(bc2_frame_t *out, uint8_t seq, const bc2_diag_t *d)
+{
+    frame_begin(out, BC2_MSG_DIAG_RSP, seq);
+    uint8_t *p = out->payload;
+    p[0] = d->last_op;
+    p[1] = d->last_lane;
+    put_u16(&p[2], d->last_rc);
+    unsigned o = 4;
+    for (unsigned i = 0; i < 3; i++) {                 /* the three most frequent failures */
+        p[o++] = d->top[i].op;
+        put_u16(&p[o], d->top[i].rc);
+        put_u16(&p[o + 2u], d->top[i].count);
+        o += 4u;
+    }
+    put_u16(&p[o], d->stale_events);
+    put_u16(&p[o + 2u], d->heals);
+    p[o + 4u] = d->mbuf_free_min;
+    put_u16(&p[o + 5u], d->mbuf_alloc_fail);
+    p[o + 7u] = d->connections;
+    put_u16(&p[o + 8u], d->lane_resets);
+    memcpy(&p[o + 10u], d->lane_fail, BC2_DIAG_LANES);
+    out->len = BC2_DIAG_RSP_LEN;
+}
+
 bc2_status_t bc2_decode_get_stats(const bc2_frame_t *f, bool *reset)
 {
     if (f->len != 1) {
