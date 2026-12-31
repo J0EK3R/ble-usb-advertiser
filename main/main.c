@@ -139,6 +139,9 @@ static void breaker_guard_init(void)
         s_breaker_count = 0;
         s_boot_count = 0;
     }
+    if (s_reset_reason == ESP_RST_BROWNOUT) {
+        s_breaker_count = 0;                                 /* a supply dip is not a firmware loop: forgive the breaker */
+    }
     s_boot_count++;
     static const esp_timer_create_args_t args = {.callback = breaker_window_expired, .name = "bc2_breaker"};
     esp_timer_handle_t timer;

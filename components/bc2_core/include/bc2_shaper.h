@@ -45,6 +45,13 @@ extern "C" {
 #define BC2_SHAPER_LANE_RETRY_MS 100u
 /** Consecutive failed scheduler starts on one lane after which the chip is reset (circuit breaker, whatever the cause). */
 #define BC2_SHAPER_LANE_FAIL_LIMIT 8u
+/**
+ * Consecutive failed scheduler starts on ALL lanes together (no start worked in between) after which the chip is reset.
+ * Covers a fault that hits every lane at once (a controller that stays degraded when the adapter's soft reset is refused
+ * by its rate guard, a host that never syncs again): the per-lane counter could not reach its limit there, because the
+ * sets are dropped after BC2_SHAPER_FAIL_LIMIT failures first.
+ */
+#define BC2_SHAPER_GLOBAL_FAIL_LIMIT 12u
 
 /** State of one physical lane. */
 typedef enum {
@@ -102,6 +109,7 @@ typedef struct {
     uint8_t lane_fail[BC2_SHAPER_MAX_LANES];   /**< diagnostics: failed starts per lane (saturating at 255) */
     uint8_t breaker_resets;        /**< circuit breaker reset requests, consumed by the core (which may suspend them) */
     uint16_t lane_resets;          /**< diagnostics: chip resets requested by the lane circuit breaker */
+    uint8_t fail_run;              /**< failed scheduler starts since the last start that worked, on any lane */
 } bc2_shaper_t;
 
 /** Prepare the shaper; @p ble and @p stats must outlive it. */
@@ -114,6 +122,8 @@ void bc2_shaper_reset(bc2_shaper_t *s);
  * Start virtual set @p id (the host view says it is not running). Direct mode calls the adapter at once and
  * returns its status; shaped mode only stores the set and returns BC2_OK (errors surface later as
  * EVT_SET_STOPPED). Returns BC2_ERR_NO_RESOURCES if no lane is free and shaping is switched off.
+ * While the adapter resets the BLE controller (start answers rc BC2_RC_RESETTING) a direct start is accepted too: the set is
+ * kept without a lane and started by bc2_shaper_service() when the sync is back.
  * @param p        parameters incl. current tuning (chan_map, interval_spread); max_events / reuse are ignored
  * @param applied_tx tx power for the ACK: applied by the adapter (direct), last learnt or requested (shaped)
  * @param rc       adapter return code on BC2_ERR_BLE_ERROR
@@ -132,7 +142,9 @@ void bc2_shaper_stop(bc2_shaper_t *s, uint8_t id, const bc2_tuning_t *t, uint32_
 void bc2_shaper_stop_all(bc2_shaper_t *s);
 
 /**
- * The adapter reported an asynchronous failure on @p lane.
+ * The adapter reported an asynchronous failure on @p lane. Reason BC2_FAILURE_CTRL_RESET (the adapter reset the BLE
+ * controller) is no failure of the set: a direct set keeps its entry and is restarted by bc2_shaper_service(), a slot set
+ * waits for its next slot, nothing is reported (-1).
  * @return the virtual set that is gone and has to be reported as EVT_SET_STOPPED, or -1
  */
 int bc2_shaper_on_failure(bc2_shaper_t *s, uint8_t lane, uint8_t reason);

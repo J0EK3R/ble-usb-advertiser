@@ -27,12 +27,13 @@ class FakeClock:
 class FakeDevice:
     """Answers the requests of the stress test; counts what it received. `fail_after` makes ble_errors rise."""
 
-    def __init__(self, clock, fail_after=None, mbuf_min=24, lane_resets=0, reboot_at=None):
+    def __init__(self, clock, fail_after=None, mbuf_min=24, lane_resets=0, reboot_at=None, ctrl_resets_per_min=0):
         self.clk = clock
         self.fail_after = fail_after
         self.mbuf_min = mbuf_min
         self.lane_resets = lane_resets
         self.reboot_at = reboot_at            # seconds after which the uptime counter starts again from 0
+        self.ctrl_resets_per_min = ctrl_resets_per_min   # controller resets the fake adapter performs (DIAG_RSP ctrl_resets)
         self.running = set()
         self.sent = {}
         self.t_start = clock.now
@@ -61,11 +62,14 @@ class FakeDevice:
             values = [elapsed_ms, 0, 0, 0, 0, errors, 0, 0, 0, 0, 10, 9, 0, 0, 0]
             return bc2adv.Frame(bc2adv.MSG_STATS_RSP, 1, struct.pack("<15I", *values)), 0.0
         if type_ == bc2adv.MSG_GET_DIAG:
-            payload = bytearray(47)
+            payload = bytearray(60)
             payload[0:4] = struct.pack("<BBH", 5 if self.fail_after is not None else 0, 2, 0x203)   # last failure
             payload[4:9] = struct.pack("<BHH", 5, 0x203, 3) if self.fail_after is not None else bytes(5)
             payload[23] = self.mbuf_min
             struct.pack_into("<H", payload, 27, self.lane_resets)
+            minutes = (self.clk.now - self.t_start) / 60.0
+            struct.pack_into("<H", payload, 50, int(minutes * self.ctrl_resets_per_min) * 4)   # transient
+            struct.pack_into("<H", payload, 52, int(minutes * self.ctrl_resets_per_min))       # ctrl_resets
             return bc2adv.Frame(bc2adv.MSG_DIAG_RSP, 1, bytes(payload)), 0.0
         return bc2adv.Frame(bc2adv.MSG_PONG, 1, bytes(9)), 0.0
 
@@ -73,12 +77,12 @@ class FakeDevice:
 CAPS = {"max_sets": 5, "max_virtual_sets": 16, "shaper_flags": 3, "keepalive_ms": 1000}
 
 
-def run(minutes, continue_on_error=False, **device_kwargs):
+def run(minutes, continue_on_error=False, max_ctrl_resets=None, **device_kwargs):
     clk = FakeClock()
     dev = FakeDevice(clk, **device_kwargs)
     out = io.StringIO()
-    runner = bc2adv.StressRunner(dev, CAPS, seed=1, log=csv.writer(out),
-                                 clock=clk.clock, sleep=clk.sleep, continue_on_error=continue_on_error)
+    runner = bc2adv.StressRunner(dev, CAPS, seed=1, log=csv.writer(out), clock=clk.clock, sleep=clk.sleep,
+                                 continue_on_error=continue_on_error, max_ctrl_resets=max_ctrl_resets)
     ok = runner.run(minutes * 60.0)
     return ok, runner, dev, out.getvalue()
 
@@ -168,6 +172,26 @@ class StressRunnerTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("circuit breaker", runner.failure)
 
+    def test_summary_shows_controller_resets_and_transient_retries(self):
+        ok, runner, _, _ = run(10, ctrl_resets_per_min=1)
+        self.assertTrue(ok, runner.problems)                       # without a limit resets are only reported
+        self.assertIn("ctrl_resets 10, transient 40", runner.summary())
+
+    def test_controller_resets_above_the_limit_fail_the_run(self):
+        ok, runner, _, _ = run(10, max_ctrl_resets=3, ctrl_resets_per_min=1)
+        self.assertFalse(ok)
+        self.assertIn("ctrl_resets 4 is above the limit 3", runner.failure)
+        self.assertLess(runner.clock() - runner.t0, 280)           # stopped at the first sample over the limit
+
+    def test_controller_resets_within_the_limit_pass(self):
+        ok, runner, _, _ = run(10, max_ctrl_resets=10, ctrl_resets_per_min=1)
+        self.assertTrue(ok, runner.problems)
+
+    def test_limit_in_continue_mode_reports_each_further_growth_once(self):
+        ok, runner, _, _ = run(10, continue_on_error=True, max_ctrl_resets=5, ctrl_resets_per_min=1)
+        self.assertFalse(ok)
+        self.assertEqual(5, len([p for p in runner.problems if p.startswith("ctrl_resets")]))   # 6, 7, 8, 9 and 10 (final sample)
+
     def test_csv_header_matches_the_row(self):
         _, _, _, log = run(1)
         first = next(csv.reader(io.StringIO(log)))
@@ -178,6 +202,9 @@ class StressRunnerTests(unittest.TestCase):
         args = bc2adv.build_parser().parse_args(["stress", "--minutes", "2", "--seed", "5", "--min-sets", "8"])
         self.assertEqual((2.0, 5, 8, 16, None), (args.minutes, args.seed, args.min_sets, args.max_sets, args.log))
         self.assertIs(bc2adv.cmd_stress, args.func)
+        self.assertIsNone(args.max_ctrl_resets)
+        limited = bc2adv.build_parser().parse_args(["stress", "--max-ctrl-resets", "12"])
+        self.assertEqual(12, limited.max_ctrl_resets)
 
 
 if __name__ == "__main__":

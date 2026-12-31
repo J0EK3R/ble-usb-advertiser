@@ -24,7 +24,7 @@ extern "C" {
 #define BC2_PROTO_MINOR 3      /**< Additive protocol changes bump this (1.1 = GATT central, docs/protocol.md 13+; 1.2 = statistics and tuning, section 20; 1.3 = virtual sets / shaper, sections 23-26). */
 #define BC2_FW_MAJOR 0         /**< Firmware version reported in HELLO_RSP. */
 #define BC2_FW_MINOR 4
-#define BC2_FW_PATCH 2
+#define BC2_FW_PATCH 3
 
 /* ------------------------------------------------------------------------- */
 /* Framing constants                                                          */
@@ -332,7 +332,9 @@ typedef enum {
     BC2_TUNE_SLOT_EVENTS = 5,       /**< advertising events per slot; 1..8, default 2 */
     BC2_TUNE_MIN_SENDS = 6,         /**< events every new value must be confirmed on air; 1..16, default 3 */
     BC2_TUNE_MAX_AGE_MS = 7,        /**< an unchanged set not served for this long gets "hot" priority; 50..5000, default 400 */
-    BC2_TUNE_SHAPER_STATE = 8       /**< read only: 0 = direct, 1 = shaped */
+    BC2_TUNE_SHAPER_STATE = 8,      /**< read only: 0 = direct, 1 = shaped */
+    /* ---- firmware 0.4.3, additive to 1.3 ---- */
+    BC2_TUNE_BENCH_CTRL_RESET = 9   /**< bench hook, write 1 = reset the BLE controller now (value 0 = nothing); reads 0. Handled by the core, not stored in bc2_tuning_t */
 } bc2_tune_key_t;
 
 #define BC2_TUNE_CHAN_MAP_DEFAULT 7u

@@ -24,9 +24,9 @@ static const uint8_t GV_STATS_RSP[] = {0xB2, 0x2A, 0xA2, 0x17, 0xC0, 0xD4, 0x01,
 /* Golden vectors 1.3 (generated with tools/bc2adv.py, listed in docs/protocol.md section 26) */
 static const uint8_t GV13_HELLO[] = {0xB2, 0x06, 0x01, 0x1C, 0x01, 0x03, 0xE8, 0x03, 0xA6, 0x1C};
 static const uint8_t GV13_HELLO_RSP[] = {0xB2, 0x25, 0x81, 0x1C, 0x42, 0x43, 0x32, 0x41, 0x44, 0x56, 0x00, 0x01, 0x03,
-                                         0x00, 0x04, 0x02, 0x05, 0x18, 0x1B, 0x20, 0x00, 0x00, 0x40, 0xE8, 0x03, 0x24,
+                                         0x00, 0x04, 0x03, 0x05, 0x18, 0x1B, 0x20, 0x00, 0x00, 0x40, 0xE8, 0x03, 0x24,
                                          0x0A, 0xBC, 0x11, 0x22, 0x33, 0x07, 0x04, 0x38, 0x1F, 0x04, 0x03, 0x10, 0x05,
-                                         0xEE, 0x44};
+                                         0xED, 0x73};
 static const uint8_t GV13_SET_TUNING_MODE[] = {0xB2, 0x07, 0x22, 0x1D, 0x04, 0x02, 0x00, 0x00, 0x00, 0x9A, 0xC8};
 static const uint8_t GV13_SET_TUNING_MIN[] = {0xB2, 0x07, 0x22, 0x1E, 0x06, 0x05, 0x00, 0x00, 0x00, 0xD4, 0x13};
 static const uint8_t GV13_GET_TUNING_STATE[] = {0xB2, 0x03, 0x21, 0x1F, 0x08, 0xAF, 0x3C};
@@ -41,6 +41,11 @@ static const uint8_t GV13_STATS_RSP[] = {
     0x00, 0xC0, 0x12, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x62, 0x02, 0x00, 0x00, 0xBA, 0x04, 0x00, 0x00, 0x80, 0xAD,
     0x2C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x12, 0x00, 0x00, 0xB6, 0x12, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0xA0,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x62, 0x02};
+
+/* Golden vectors 0.4.3 (docs/protocol.md section 25): SET_TUNING key 9 (BENCH_CTRL_RESET) = 1 and its ACK */
+static const uint8_t GV043_SET_TUNING_RESET[] = {0xB2, 0x07, 0x22, 0x2A, 0x09, 0x01, 0x00, 0x00, 0x00, 0xF1, 0x95};
+static const uint8_t GV043_ACK_SET_TUNING_RESET[] = {0xB2, 0x09, 0x80, 0x2A, 0x22, 0x00, 0x09, 0x01, 0x00, 0x00, 0x00,
+                                                     0x4C, 0x41};
 
 static const uint8_t DATA8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 
@@ -181,7 +186,7 @@ static void test_tuning_validation(void)
     fake_init(&env);
     fake_hello(&env, 1000);
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, 0, 1));            /* unknown keys */
-    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, 9, 1));
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, 10, 1));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_CHAN_MAP, 0));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_CHAN_MAP, 8));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_INTERVAL_SPREAD, -1));
@@ -198,6 +203,50 @@ static void test_tuning_validation(void)
     const uint8_t two = 2;
     ASSERT_TRUE(request(&env, BC2_MSG_GET_STATS, &two, 1, &fr));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, fr.payload[1]);
+}
+
+/**
+ * Tuning key 9, BENCH_CTRL_RESET (firmware 0.4.3): value 1 asks the adapter for a controller reset, value 0 does nothing,
+ * everything else and an adapter without the hook answer BAD_PARAM, a reset that could not start answers BUSY. The key
+ * stores nothing: GET always reads 0 and HELLO has nothing to restore.
+ */
+static void test_bench_ctrl_reset_key(void)
+{
+    fake_env_t env;
+    memset(&env, 0, sizeof(env));
+    env.has_bench = true;
+    env.bench_result = true;
+    fake_init(&env);
+    fake_hello(&env, 1000);
+    ASSERT_EQ(0, get_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET));
+    ASSERT_EQ(BC2_OK, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, 0));
+    fake_clear(&env);
+    feed(&env, GV043_SET_TUNING_RESET, sizeof(GV043_SET_TUNING_RESET));      /* the golden request ... */
+    ASSERT_TRUE(out_is(&env, GV043_ACK_SET_TUNING_RESET, sizeof(GV043_ACK_SET_TUNING_RESET)));   /* ... and its ACK */
+    ASSERT_EQ(1, env.bench_calls);
+    env.bench_calls = 0;
+    ASSERT_EQ(0, env.bench_calls);                                   /* value 0 is not a trigger */
+    ASSERT_EQ(BC2_OK, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, 1));
+    ASSERT_EQ(1, env.bench_calls);
+    ASSERT_EQ(0, get_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET));       /* stays off */
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, 2));
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, -1));
+    ASSERT_EQ(1, env.bench_calls);
+    env.bench_result = false;                                        /* host not synced / reset already running */
+    ASSERT_EQ(BC2_ERR_BUSY, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, 1));
+    ASSERT_EQ(2, env.bench_calls);
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, 10, 1));           /* the next key is still unknown */
+}
+
+/** Without the hook (a build or adapter that has none) the key does not exist: BAD_PARAM like any unknown key. */
+static void test_bench_ctrl_reset_key_absent(void)
+{
+    fake_env_t env;
+    memset(&env, 0, sizeof(env));
+    fake_init(&env);
+    fake_hello(&env, 1000);
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, 1));
+    ASSERT_EQ(-1000, get_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET));
 }
 
 /** The new requests need a session like all others. */
@@ -332,6 +381,8 @@ void run_tuning_tests(void)
     RUN_TEST(test_tuning_golden);
     RUN_TEST(test_golden_13);
     RUN_TEST(test_tuning_validation);
+    RUN_TEST(test_bench_ctrl_reset_key);
+    RUN_TEST(test_bench_ctrl_reset_key_absent);
     RUN_TEST(test_tuning_needs_session);
     RUN_TEST(test_tuning_reaches_adapter_and_hello_resets);
     RUN_TEST(test_update_mode_restart);

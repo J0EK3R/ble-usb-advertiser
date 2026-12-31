@@ -79,6 +79,9 @@ typedef struct {
     int start_fail_count;
     bool has_diag;                  /**< get_diag() is offered (set before fake_init*()); it returns @c diag */
     bc2_diag_t diag;                /**< what the fake adapter reports through get_diag() */
+    bool has_bench;                 /**< bench_ctrl_reset() is offered (set before fake_init*()) */
+    bool bench_result;              /**< what bench_ctrl_reset() returns (true = a reset was started) */
+    int bench_calls;                /**< number of bench_ctrl_reset() calls */
     uint32_t due_ms[BC2_SHAPER_MAX_LANES];   /**< fake_advance(): when the slot of a lane completes, 0 = none */
     int due_seen;                   /**< number of recorded calls already replayed by fake_advance() */
     /* IO fake */

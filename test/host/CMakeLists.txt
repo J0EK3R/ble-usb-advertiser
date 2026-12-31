@@ -55,6 +55,13 @@ foreach(case baseline h1_update_fallback_race h1_stale_event_after_stop h1_termi
              breaker_poisoned_lane diag_names_the_failure transient_memory_error_recovers
              transient_memory_error_persists transient_update_recovers degraded_controller_is_reset repeated_controller_resets_keep_the_sets
              rare_shortage_does_not_reset
-             other_error_not_transient random)
+             other_error_not_transient
+             ctrl_reset_slow_sync_50ms ctrl_reset_slow_sync_400ms ctrl_reset_sync_never_comes
+             ctrl_reset_stop_after_window_resets_chip ctrl_reset_stop_in_window ctrl_reset_stop_all_in_window
+             ctrl_reset_direct_sets_restart ctrl_reset_direct_sets_restart_slow ctrl_reset_direct_stop_in_window
+             ctrl_reset_rate_limit ctrl_reset_rate_distance
+             core_stop_all_in_window core_hello_in_window core_keepalive_lost_in_window core_button_in_window
+             core_bench_key_direct_sets_survive
+             random)
     add_test(NAME stress_${case} COMMAND bc2_stress_tests ${case})
 endforeach()

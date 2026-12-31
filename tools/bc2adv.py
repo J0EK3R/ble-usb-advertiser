@@ -12,6 +12,7 @@ small command line on top of it:
     stats, tuning   protocol 1.2/1.3: firmware counters and volatile tuning values
     diag    firmware 0.4.1: BLE adapter failure diagnostics (GET_DIAG)
     shaper  protocol 1.3: start N virtual sets, update some, print the shaper counters
+    ctrl-reset   firmware 0.4.3 bench hook: reset the BLE controller on purpose
     stress  firmware 0.4.1: soak test (start / update / stop / reconnect cycles), fails at the first ble_error
     fuzz    send garbage / truncated / corrupted frames between valid ones
     scan, connect, discover, read, write, write-cmd, notify, disconnect, gatt-status, failsafe,
@@ -52,6 +53,9 @@ RESET_REASONS = {0: "unknown", 1: "power-on", 2: "external pin", 3: "software", 
                  6: "task watchdog", 7: "other watchdog", 8: "deep sleep", 9: "brownout", 10: "SDIO", 11: "USB", 12: "JTAG"}
 DIAG_OPS = {0: "none", 1: "configure", 2: "set_addr", 3: "set_data", 4: "rsp_set_data", 5: "start", 6: "stop",
             7: "remove", 8: "update_set_data", 9: "update_fallback", 10: "restart"}
+# Firmware 0.4.3: SET_TUNING key 9 = bench hook, value 1 resets the BLE controller on purpose (docs/protocol.md section 25);
+# deliberately not part of TUNE_KEYS: it is a trigger that stores nothing, `tuning` (read all) must not list it
+BENCH_CTRL_RESET_KEY = 9
 # Protocol 1.3: shaper / virtual sets (docs/protocol.md sections 23-26); key 8 is read only
 TUNE_KEYS = {"chan_map": 1, "interval_spread": 2, "update_mode": 3, "shaper_mode": 4, "slot_events": 5,
              "min_sends": 6, "max_age_ms": 7, "shaper_state": 8}
@@ -676,6 +680,26 @@ def cmd_tuning(args):
         link.close()
 
 
+def cmd_ctrl_reset(args):
+    """Bench hook (firmware 0.4.3): reset the BLE controller on purpose, to see what real hubs do (docs/protocol.md section 25)."""
+    link, _ = open_link(args)
+    try:
+        before = read_diag(link)["ctrl_resets"]
+        for i in range(args.count):
+            if i:
+                time.sleep(args.interval)
+            link.command(MSG_SET_TUNING, tuning_payload(BENCH_CTRL_RESET_KEY, 1))
+            print("controller reset %d of %d requested" % (i + 1, args.count))
+        time.sleep(0.5)                                  # let the host sync again before reading the counter
+        print("ctrl_resets: %d -> %d" % (before, read_diag(link)["ctrl_resets"]))
+    except DeviceError as exc:
+        if exc.status == 3:
+            raise DeviceError("firmware without the bench hook (needs 0.4.3): %s" % exc, exc.status, exc.extra)
+        raise
+    finally:
+        link.close()
+
+
 def cmd_hold(args):
     link, caps = open_link(args)
     stop_event = threading.Event()
@@ -855,8 +879,10 @@ class StressRunner:
     """
 
     def __init__(self, link, caps, seed=1, min_sets=6, max_sets=16, log=None, clock=time.monotonic, sleep=time.sleep,
-                 continue_on_error=False):
+                 continue_on_error=False, max_ctrl_resets=None):
         self.link, self.caps = link, caps
+        self.max_ctrl_resets = max_ctrl_resets       # None = controller resets are tolerated, N = more than N is a problem
+        self.ctrl_reported = 0                       # highest ctrl_resets value already reported as a problem
         self.continue_on_error = continue_on_error   # True: keep running after a problem, collect them all
         self.problems = []               # every problem seen (continue mode: all, else just the first)
         self.seen = {}                   # counter name -> value of the last sample
@@ -977,6 +1003,10 @@ class StressRunner:
         if grew["lane_resets"] > 0 or grew["breaker_resets"] > 0 or grew["breaker_suspended"] > 0:
             return "lane circuit breaker fired (lane_resets %d, consecutive breaker resets %d, suspended %d) at %.0f s" % (
                 diag["lane_resets"], diag["breaker_resets"], diag["breaker_suspended"], when)
+        if self.max_ctrl_resets is not None and diag["ctrl_resets"] > max(self.max_ctrl_resets, self.ctrl_reported):
+            self.ctrl_reported = diag["ctrl_resets"]
+            return "ctrl_resets %d is above the limit %d at %.0f s (transient %d)" % (
+                diag["ctrl_resets"], self.max_ctrl_resets, when, diag["transient"])
         if self.mbuf_min < STRESS_MBUF_MIN and not self.mbuf_reported:
             self.mbuf_reported = True
             return "mbuf pool low-water mark %d at %.0f s" % (self.mbuf_min, when)
@@ -1044,9 +1074,11 @@ class StressRunner:
     def summary(self):
         """One line for the console."""
         elapsed = self.clock() - self.t0
-        text = "%s after %.0f s, %d cycles, %d samples, mbuf low-water %s%s" % (
+        diag = self.last_sample[1] if self.last_sample is not None else None
+        counters = ", ctrl_resets %d, transient %d" % (diag["ctrl_resets"], diag["transient"]) if diag else ""
+        text = "%s after %.0f s, %d cycles, %d samples, mbuf low-water %s%s%s" % (
             "FAIL" if self.problems else "PASS", elapsed, self.cycles, self.samples,
-            self.mbuf_min if self.mbuf_min != 255 else "n/a", ": " + self.problems[0] if self.problems else "")
+            self.mbuf_min if self.mbuf_min != 255 else "n/a", counters, ": " + self.problems[0] if self.problems else "")
         if len(self.problems) > 1:
             text += "\n  %d problems in total:\n    %s" % (len(self.problems), "\n    ".join(self.problems))
         return text
@@ -1064,7 +1096,7 @@ def cmd_stress(args):
             writer = csv.writer(handle)
             writer.writerow(STRESS_CSV_HEADER)
             runner = StressRunner(link, caps, args.seed, args.min_sets, args.max_sets, writer,
-                                  continue_on_error=args.continue_on_error)
+                                  continue_on_error=args.continue_on_error, max_ctrl_resets=args.max_ctrl_resets)
             ok = runner.run(args.minutes * 60.0)
             print(runner.summary())
             if runner.last_sample is not None:           # the state at the end, read in the same session (no reopen!)
@@ -1613,6 +1645,11 @@ def build_parser():
     tuning.add_argument("key", nargs="?", choices=sorted(TUNE_KEYS), help="default: read all")
     tuning.add_argument("value", nargs="?", help="new value; omit to read")
     tuning.set_defaults(func=cmd_tuning)
+    ctrl = sub.add_parser("ctrl-reset", help="firmware 0.4.3 bench hook: reset the BLE controller on purpose "
+                                             "(ends all advertising, GATT links and the scan; sets restart)")
+    ctrl.add_argument("--count", type=int, default=1, help="number of resets")
+    ctrl.add_argument("--interval", type=float, default=1.0, help="seconds between resets")
+    ctrl.set_defaults(func=cmd_ctrl_reset)
     shaper = sub.add_parser("shaper", help="protocol 1.3: start N virtual sets, update some, print the shaper counters")
     shaper.add_argument("--sets", type=int, default=8, help="number of sets to start (up to 16)")
     shaper.add_argument("--first-id", type=int, default=0)
@@ -1632,6 +1669,9 @@ def build_parser():
     stress.add_argument("--seed", type=int, default=1)
     stress.add_argument("--continue-on-error", action="store_true",
                         help="do not stop at the first problem: collect all, the exit code is still 1 if there was one")
+    stress.add_argument("--max-ctrl-resets", type=int, default=None, metavar="N",
+                        help="firmware 0.4.2+: BLE controller resets the run may cause; more than N is a problem "
+                             "(default: only reported in the summary)")
     stress.add_argument("--log", default=None, help="CSV file (default stress-seed<N>.csv)")
     stress.set_defaults(func=cmd_stress)
     sub.add_parser("shell").set_defaults(func=cmd_shell)

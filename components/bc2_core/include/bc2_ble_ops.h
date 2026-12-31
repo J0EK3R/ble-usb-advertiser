@@ -17,6 +17,20 @@
 extern "C" {
 #endif
 
+/**
+ * rc value of a failed start / update that did NOT fail: the adapter is resetting the BLE controller (task 243b) and
+ * the host is not synced yet. Nothing was changed, nothing is an error; the caller keeps the set and asks again later
+ * (the adapter wakes the core task when the sync is back). After the adapter's sync limit (1 s) without a sync the adapter
+ * stops using this value and answers 0xFFFF ("not synced") instead, which counts as an ordinary error.
+ */
+#define BC2_RC_RESETTING 0xFFFEu
+
+/**
+ * Failure reason (take_failure) of a lane that vanished because the adapter reset the BLE controller. Internal: it is
+ * never sent to the host. The shaper restarts a direct set by itself and does not count the reset against a slot set.
+ */
+#define BC2_FAILURE_CTRL_RESET 0xFEu
+
 /** Parameters of one advertising set as handed to the BLE adapter. */
 typedef struct {
     uint8_t flags;            /**< SET_START flag byte (AD flags bit, PDU type) */
@@ -56,6 +70,11 @@ typedef struct {
      * controller really sent the requested number of advertising events. Each completion is returned once.
      */
     bool (*take_done)(void *ctx, uint8_t *lane);
+    /**
+     * Optional (NULL = no bench hook): reset the BLE controller on purpose (tuning key BENCH_CTRL_RESET). Returns false if
+     * no reset was started (the host is not synced, a reset is already running). Not rate limited.
+     */
+    bool (*bench_ctrl_reset)(void *ctx);
     /** Optional (NULL = no diagnostics): fill the adapter part of the diagnostics (everything but lane_resets). */
     void (*get_diag)(void *ctx, bc2_diag_t *out);
 } bc2_ble_ops_t;

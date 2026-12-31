@@ -651,6 +651,67 @@ static void test_direct_failure_reports_virtual_id(void)
     ASSERT_EQ(0x03, pong_mask(&env));
 }
 
+/** A start that only waits for the adapter's controller reset (rc BC2_RC_RESETTING) is no error: nothing counted, no set dropped. */
+static void test_deferred_start_is_no_error(void)
+{
+    fake_env_t env;
+    setup(&env, 2);
+    tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
+    start_set(&env, 0);
+    start_set(&env, 5);
+    env.start_fail_data = -1;
+    env.start_fail_count = 400;                            /* "resetting" for many scheduler rounds */
+    env.error_rc = BC2_RC_RESETTING;
+    env.start_result = BC2_OK;
+    fake_clear(&env);
+    fake_advance(&env, 1500, true);
+    ASSERT_EQ(0, env.core.stats.ble_errors);               /* not counted */
+    ASSERT_EQ(0, env.core.shaper.lane[0].fail_streak);     /* no lane failure (breaker) ... */
+    ASSERT_EQ(0, env.core.shaper.vs[5].fail_streak);       /* ... no set failure ... */
+    ASSERT_EQ(0, env.hard_resets);
+    ASSERT_EQ(0x21, pong_mask(&env));                      /* ... and both sets are still running */
+    ASSERT_TRUE(count_starts(&env, true) > 0);             /* the sets are served once the adapter answers again */
+}
+
+/** Failed starts on every lane without a success in between reset the chip, although no single lane reaches its limit. */
+static void test_global_failure_streak_resets_chip(void)
+{
+    fake_env_t env;
+    setup(&env, 5);
+    tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
+    for (uint8_t id = 0; id < 8; id++) {
+        start_set(&env, id);
+    }
+    env.start_fail_data = -1;
+    env.start_fail_count = 100000;
+    env.error_rc = 0x207;
+    fake_advance(&env, 1000, true);
+    ASSERT_TRUE(env.hard_resets >= 1);
+    ASSERT_TRUE(env.core.stats.ble_errors >= BC2_SHAPER_GLOBAL_FAIL_LIMIT);
+}
+
+/**
+ * After a controller reset (BC2_FAILURE_CTRL_RESET) a direct set is restarted by the firmware (no EVT_SET_STOPPED, no
+ * ACK error for the host) and a slot set is not charged with a failure.
+ */
+static void test_ctrl_reset_failure_restarts_direct_set(void)
+{
+    fake_env_t env;
+    setup(&env, 5);
+    start_set(&env, 0);
+    start_set(&env, 1);
+    env.failure_pending = true;
+    env.failure_set = 1;
+    env.failure_reason = BC2_FAILURE_CTRL_RESET;
+    fake_clear(&env);
+    fake_tick(&env, env.now_ms + 20);
+    ASSERT_EQ(0, fake_out_count(&env));                    /* no EVT_SET_STOPPED */
+    ASSERT_EQ(0x03, pong_mask(&env));
+    fake_tick(&env, env.now_ms + 20);
+    ASSERT_TRUE(count_starts(&env, false) >= 1);           /* the set was started again by the firmware */
+    ASSERT_TRUE(env.core.shaper.vs[1].lane >= 0);
+}
+
 /** Old hosts keep the old limits and the old frame lengths. */
 static void test_protocol_gating(void)
 {
@@ -716,7 +777,7 @@ static void test_shaper_tuning_keys(void)
     ASSERT_EQ(BC2_ERR_BAD_PARAM, tuning_set(&env, BC2_TUNE_MAX_AGE_MS, 49));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, tuning_set(&env, BC2_TUNE_MAX_AGE_MS, 5001));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, tuning_set(&env, BC2_TUNE_SHAPER_STATE, 1));   /* read only */
-    ASSERT_EQ(BC2_ERR_BAD_PARAM, tuning_set(&env, 9, 1));
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, tuning_set(&env, 10, 1));
     ASSERT_EQ(8, tuning_get(&env, BC2_TUNE_SLOT_EVENTS));
     fake_hello_minor(&env, 3, 1000);                       /* HELLO restores the defaults */
     ASSERT_EQ(1, tuning_get(&env, BC2_TUNE_SHAPER_MODE));
@@ -814,6 +875,9 @@ static void test_breaker_without_rtc_counter_is_unlimited(void)
 
 void run_shaper_tests(void)
 {
+    RUN_TEST(test_deferred_start_is_no_error);
+    RUN_TEST(test_global_failure_streak_resets_chip);
+    RUN_TEST(test_ctrl_reset_failure_restarts_direct_set);
     RUN_TEST(test_breaker_reset_loop_guard);
     RUN_TEST(test_breaker_without_rtc_counter_is_unlimited);
     RUN_TEST(test_direct_identity);

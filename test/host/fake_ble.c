@@ -116,6 +116,13 @@ static void f_get_diag(void *ctx, bc2_diag_t *out)
     *out = ((fake_env_t *)ctx)->diag;
 }
 
+static bool f_bench_ctrl_reset(void *ctx)
+{
+    fake_env_t *env = ctx;
+    env->bench_calls++;
+    return env->bench_result;
+}
+
 /** Operations table of the fake; take_done only when the feedback is switched on. */
 static bc2_ble_ops_t make_ble_ops(fake_env_t *env)
 {
@@ -123,7 +130,8 @@ static bc2_ble_ops_t make_ble_ops(fake_env_t *env)
                            .device_id = f_device_id, .start = f_start, .update = f_update,
                            .stop = f_stop, .take_failure = f_take_failure,
                            .take_done = env->feedback ? f_take_done : NULL,
-                           .get_diag = env->has_diag ? f_get_diag : NULL};
+                           .get_diag = env->has_diag ? f_get_diag : NULL,
+                           .bench_ctrl_reset = env->has_bench ? f_bench_ctrl_reset : NULL};
 }
 
 /* ---- fake bc2_io_ops_t ---- */
@@ -286,6 +294,8 @@ void fake_init_conns(fake_env_t *env, uint8_t max_conns)
 {
     const bool feedback = env->feedback;
     const bool has_diag = env->has_diag;
+    const bool has_bench = env->has_bench;
+    const bool bench_result = env->bench_result;
     const bool breaker_ops = env->breaker_ops;
     const bc2_diag_t diag = env->diag;          /* chosen by the test before the init call */
     fake_init_no_gatt(env);
@@ -293,6 +303,8 @@ void fake_init_conns(fake_env_t *env, uint8_t max_conns)
     env->max_conns = max_conns;
     env->feedback = feedback;
     env->has_diag = has_diag;
+    env->has_bench = has_bench;
+    env->bench_result = bench_result;
     env->breaker_ops = breaker_ops;
     env->diag = diag;
     const bc2_ble_ops_t ble = make_ble_ops(env);
@@ -318,6 +330,8 @@ void fake_init_no_gatt(fake_env_t *env)
 {
     const bool feedback = env->feedback;
     const bool has_diag = env->has_diag;
+    const bool has_bench = env->has_bench;
+    const bool bench_result = env->bench_result;
     const bool breaker_ops = env->breaker_ops;
     const bc2_diag_t diag = env->diag;
     memset(env, 0, sizeof(*env));
@@ -327,6 +341,8 @@ void fake_init_no_gatt(fake_env_t *env)
     env->start_fail_data = -1;
     env->feedback = feedback;
     env->has_diag = has_diag;
+    env->has_bench = has_bench;
+    env->bench_result = bench_result;
     env->breaker_ops = breaker_ops;
     env->diag = diag;
     const bc2_ble_ops_t ble = make_ble_ops(env);

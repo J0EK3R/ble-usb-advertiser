@@ -30,6 +30,15 @@ static uint8_t lane_count(const bc2_shaper_t *s)
     return n > BC2_SHAPER_MAX_LANES ? (uint8_t)BC2_SHAPER_MAX_LANES : n;
 }
 
+/**
+ * True if a failed adapter start / update only waited for the BLE controller reset the adapter runs (task 243b): nothing
+ * was changed, nothing failed. The caller keeps the set and asks again at the next service round.
+ */
+static bool is_deferred(bc2_status_t st, uint16_t rc)
+{
+    return st == BC2_ERR_BLE_ERROR && rc == BC2_RC_RESETTING;
+}
+
 /** Add @p add to the credit of @p v, saturating at 255. */
 static void add_credit(bc2_vset_t *v, uint8_t add)
 {
@@ -71,7 +80,7 @@ static void lane_stop(bc2_shaper_t *s, uint8_t lane)
 
 /**
  * A scheduler start on @p lane failed: keep the scheduler away from the lane for BC2_SHAPER_LANE_RETRY_MS and, after
- * BC2_SHAPER_LANE_FAIL_LIMIT failures in a row, request a chip reset. The reset is the safety net for any state of
+ * BC2_SHAPER_LANE_FAIL_LIMIT failures in a row on this lane or BC2_SHAPER_GLOBAL_FAIL_LIMIT on all lanes together, request a chip reset. The reset is the safety net for any state of
  * the controller / host that only a reboot cures: the endless error loop can no longer persist.
  */
 static void lane_start_failed(bc2_shaper_t *s, uint8_t lane, uint32_t now_ms)
@@ -80,8 +89,11 @@ static void lane_start_failed(bc2_shaper_t *s, uint8_t lane, uint32_t now_ms)
     s->stats->ble_errors++;
     l->retry_at_ms = now_ms + BC2_SHAPER_LANE_RETRY_MS;
     l->retry_wait = true;
-    if (++l->fail_streak >= BC2_SHAPER_LANE_FAIL_LIMIT) {
+    const bool lane_limit = ++l->fail_streak >= BC2_SHAPER_LANE_FAIL_LIMIT;
+    const bool global_limit = ++s->fail_run >= BC2_SHAPER_GLOBAL_FAIL_LIMIT;
+    if (lane_limit || global_limit) {
         l->fail_streak = 0;
+        s->fail_run = 0;
         if (s->breaker_resets < 255u) {
             s->breaker_resets++;                  /* consumed by the core: hard reset (unless suspended) */
         }
@@ -147,9 +159,14 @@ static bc2_status_t start_on_lane(bc2_shaper_t *s, uint8_t lane, uint8_t id, boo
 
     int8_t tx = p.tx_power;
     uint16_t dummy_rc = 0;
-    const bc2_status_t st = s->ble->start(s->ble->ctx, lane, &p, &tx, rc != NULL ? rc : &dummy_rc);
+    uint16_t *rcp = rc != NULL ? rc : &dummy_rc;
+    *rcp = 0;
+    const bc2_status_t st = s->ble->start(s->ble->ctx, lane, &p, &tx, rcp);
     if (st != BC2_OK) {
         l->configured = false;                    /* the adapter removes the instance after a failed start */
+        if (is_deferred(st, *rcp)) {
+            return st;                            /* waiting for the controller reset: not a failure of the lane */
+        }
         if (s->lane_fail[lane] < 255u) {
             s->lane_fail[lane]++;                 /* diagnostics: which lane keeps failing */
         }
@@ -157,6 +174,7 @@ static bc2_status_t start_on_lane(bc2_shaper_t *s, uint8_t lane, uint8_t id, boo
     }
     l->configured = true;
     l->fail_streak = 0;                           /* a start worked: the lane is healthy (circuit breaker) */
+    s->fail_run = 0;
     l->retry_wait = false;
     memcpy(l->profile_key, key, sizeof(key));
     l->cfg_interval = p.interval;
@@ -190,6 +208,29 @@ static int find_free_lane(const bc2_shaper_t *s, uint8_t id, uint32_t now_ms)
         }
     }
     return -1;
+}
+
+/**
+ * Direct start: choose a lane for @p id like find_free_lane(), but never hand out a lane that another waiting set needs.
+ * Direct sets that have no lane yet (they wait for the BLE controller reset to finish, see assign_direct()) will take
+ * the free lanes first; without this rule a newcomer could take "their" lane and leave them without one for good.
+ * @return lane number or -1
+ */
+static int find_lane_for_new(const bc2_shaper_t *s, uint8_t id, uint32_t now_ms)
+{
+    unsigned waiting = 0;
+    unsigned free_lanes = 0;
+    for (unsigned i = 0; i < BC2_SHAPER_MAX_VSETS; i++) {
+        if (i != id && s->vs[i].active && !s->vs[i].stopping && s->vs[i].lane < 0) {
+            waiting++;
+        }
+    }
+    for (uint8_t i = 0; i < lane_count(s); i++) {
+        if (lane_available(s, i, now_ms)) {
+            free_lanes++;
+        }
+    }
+    return free_lanes > waiting ? find_free_lane(s, id, now_ms) : -1;
 }
 
 /** Store a SET_START in the entry of @p id (takes over an entry that is still flushing a stop). */
@@ -375,7 +416,12 @@ static void assign_direct(bc2_shaper_t *s, const bc2_tuning_t *t, uint32_t now_m
         if (lane < 0) {
             continue;                             /* a slot is still finishing, try again at its completion */
         }
-        if (start_on_lane(s, (uint8_t)lane, i, false, t, now_ms, NULL, NULL) != BC2_OK) {
+        uint16_t rc = 0;
+        const bc2_status_t st = start_on_lane(s, (uint8_t)lane, i, false, t, now_ms, NULL, &rc);
+        if (is_deferred(st, rc)) {
+            return;                               /* controller reset running: every other start waits too, ask again later */
+        }
+        if (st != BC2_OK) {
             lane_start_failed(s, (uint8_t)lane, now_ms);
             drop_vset(s, i);
         }
@@ -396,12 +442,17 @@ static void fill_slots(bc2_shaper_t *s, const bc2_tuning_t *t, uint32_t now_ms)
         bc2_vset_t *v = &s->vs[id];
         s->rr_next = (uint8_t)(((unsigned)id + 1u) % BC2_SHAPER_MAX_VSETS);
         const uint32_t gap = (uint32_t)(now_ms - v->last_served_ms);
-        if (start_on_lane(s, lane, (uint8_t)id, true, t, now_ms, NULL, NULL) == BC2_OK) {
+        uint16_t rc = 0;
+        const bc2_status_t st = start_on_lane(s, lane, (uint8_t)id, true, t, now_ms, NULL, &rc);
+        if (st == BC2_OK) {
             s->stats->shaper_slots++;
             if (gap > s->stats->shaper_gap_ms_max) {
                 s->stats->shaper_gap_ms_max = gap;
             }
             continue;
+        }
+        if (is_deferred(st, rc)) {
+            return;                               /* controller reset running: no ble_error, no back-off, no fail_streak */
         }
         lane_start_failed(s, lane, now_ms);
         v->last_served_ms = now_ms;               /* let the others have their turn before retrying */
@@ -442,15 +493,24 @@ void bc2_shaper_reset(bc2_shaper_t *s)
 bc2_status_t bc2_shaper_start(bc2_shaper_t *s, uint8_t id, const bc2_set_params_t *p, const bc2_tuning_t *t,
                               int8_t *applied_tx, uint16_t *rc, uint32_t now_ms)
 {
+    uint16_t local_rc = 0;
+    if (rc == NULL) {
+        rc = &local_rc;
+    }
     if (!s->shaped && t->shaper_mode == 2u) {
         enter_shaped(s, now_ms);
     }
     if (!s->shaped) {
-        const int lane = find_free_lane(s, id, now_ms);
+        const int lane = find_lane_for_new(s, id, now_ms);
         if (lane >= 0) {
             store_start(s, id, p, now_ms);       /* direct: exactly today's adapter call */
-            const bc2_status_t st = start_on_lane(s, (uint8_t)lane, id, false, t, now_ms, applied_tx, rc);
-            if (st != BC2_OK) {
+            bc2_status_t st = start_on_lane(s, (uint8_t)lane, id, false, t, now_ms, applied_tx, rc);
+            if (is_deferred(st, *rc)) {
+                /* The BLE controller is being reset right now. The set is accepted and started by assign_direct()
+                 * when the sync is back (the host gets its ACK and a set that runs a few ms later, not a BLE error). */
+                *applied_tx = s->tx_known ? s->last_applied_tx : p->tx_power;
+                st = BC2_OK;
+            } else if (st != BC2_OK) {
                 free_vset(&s->vs[id]);
             } else {
                 s->vs[id].tx_power = *applied_tx;  /* restarts (update mode 1) use the applied power */
@@ -495,12 +555,13 @@ bc2_status_t bc2_shaper_update(bc2_shaper_t *s, uint8_t id, uint16_t mfr_id, con
     const uint8_t lane = (uint8_t)v->lane;
     if (t->update_mode != 1u) {
         const bc2_status_t st = s->ble->update(s->ble->ctx, lane, mfr_id, data, len, rc);
-        if (st == BC2_OK) {
+        if (st == BC2_OK || is_deferred(st, *rc)) {
+            /* Deferred: the BLE controller is being reset, the set restarts with this data when the sync is back. */
             v->mfr_id = mfr_id;
             v->data_len = len;
             memcpy(v->data, data, len);
         }
-        return st;
+        return is_deferred(st, *rc) ? BC2_OK : st;
     }
     /* Update mode 1: stop and start again with the new data and the parameters the set was started with. */
     v->mfr_id = mfr_id;
@@ -512,6 +573,9 @@ bc2_status_t bc2_shaper_update(bc2_shaper_t *s, uint8_t id, uint16_t mfr_id, con
     s->lane[lane].configured = false;
     lane_release(s, lane);
     const bc2_status_t st = start_on_lane(s, lane, id, false, t, now_ms, NULL, rc);
+    if (is_deferred(st, *rc)) {
+        return BC2_OK;                            /* controller reset running: assign_direct() starts the set afterwards */
+    }
     if (st != BC2_OK) {
         free_vset(v);                             /* the set is gone */
     }
@@ -547,11 +611,24 @@ void bc2_shaper_stop_all(bc2_shaper_t *s)
 
 int bc2_shaper_on_failure(bc2_shaper_t *s, uint8_t lane, uint8_t reason)
 {
-    (void)reason;
     if (lane >= BC2_SHAPER_MAX_LANES || s->lane[lane].state == BC2_LANE_IDLE) {
         return -1;
     }
     const int id = s->lane[lane].set;
+    if (reason == BC2_FAILURE_CTRL_RESET) {
+        /* The adapter reset the BLE controller: the instance is gone, the set is fine. A direct set keeps its entry
+         * (parameters and the latest data) and gets a lane again from assign_direct() as soon as the host is synced,
+         * so the host never sees EVT_SET_STOPPED for it. A slot set simply waits for its next slot; the reset is not
+         * counted as a failure of the set (fail_streak). A set whose stop is pending stays "stopping" and is flushed or
+         * dropped by the usual rules, so a stop is never undone. */
+        if (s->lane[lane].state == BC2_LANE_DIRECT) {
+            lane_release(s, lane);
+            s->lane[lane].configured = false;
+        } else {
+            lane_stop(s, lane);
+        }
+        return -1;
+    }
     if (s->lane[lane].state == BC2_LANE_DIRECT) {
         lane_release(s, lane);                    /* the adapter already marked the instance as gone */
         s->lane[lane].configured = false;

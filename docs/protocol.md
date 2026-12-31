@@ -753,13 +753,14 @@ exceed it. A host that wants more devices checks `proto_minor >= 3` and `shaper_
   the set (the stop telegram of a BC2 device) is still sent until it was confirmed `MIN_SENDS` events, at most
   `STOP_FLUSH_MAX_MS` = 1000 ms; then the set disappears (counter `shaper_stop_late` if the time ran out).
 - **Safety is unchanged and immediate in both modes**: keep-alive timeout, button, HELLO, STOP_ALL and internal failures
-  stop every lane at once (a failed stop is retried once, then the chip is reset, section 7) and clear all sets
+  (also while the BLE controller is being reset, section 27) stop every lane at once (a failed stop is retried once, then the chip is reset, section 7) and clear all sets
   **including pending stops** (silence beats delivery). Keep-alive and the GATT safety stop are not touched by the shaper.
 - **Lane back-off and circuit breaker** (firmware 0.4.1): when a slot or direct start the scheduler makes on a lane fails,
   the scheduler leaves that lane alone for 100 ms (at most 10 counted `ble_errors` per second and lane). Eight failed
   starts in a row on one lane request a chip reset, exactly like a stop that failed twice: the host sees the port
   disappear and reconnects. This guarantees that an endless error state of the controller or host stack cannot persist.
-  Host initiated starts (direct mode) are not part of it: they are answered with `BLE_ERROR`.
+  Host initiated starts (direct mode) are not part of it: they are answered with `BLE_ERROR`. Since firmware 0.4.3 the chip is
+  also reset after 12 failed scheduler starts in a row on all lanes together (a fault that hits every lane at once).
   **Reset loop guard**: the number of consecutive breaker resets is kept in RTC memory (survives the software reset,
   cleared by a power-on and after 10 minutes of stable uptime). After 3 consecutive breaker resets the breaker does not
   reset the chip any more: the stick stays up, the failing lane stays backed off, failing sets are dropped as usual
@@ -780,6 +781,9 @@ scheduling decision):
 | 6 | MIN_SENDS | 1..16 (3) | events every new value must be confirmed on air |
 | 7 | MAX_AGE_MS | 50..5000 (400) | an unchanged set not served for this long gets priority 2 |
 | 8 | SHAPER_STATE | read only | 0 = direct, 1 = shaped; SET_TUNING on it answers `BAD_PARAM` |
+| 9 | BENCH_CTRL_RESET | trigger, 0..1 | **Firmware 0.4.3, bench hook.** `SET_TUNING(9, 1)` resets the BLE controller at once (see section 27: all advertising, GATT links and the scan end, the sets restart after the sync), `SET_TUNING(9, 0)` does nothing. Answers `ACK(OK, 9, value)`; `BUSY` if no reset could start (host not synced, a reset already running); other values `BAD_PARAM`. `GET_TUNING(9)` always reads 0. Nothing is stored, so HELLO has nothing to restore; the hook is off unless a host sends it and is not rate limited. A firmware before 0.4.3 answers `BAD_PARAM` (unknown key). |
+
+Key 9 is additive: protocol minor stays 1.3, like keys 4 - 8 it is accepted whatever minor the HELLO announced, and an existing host never sends it, so nothing changes for it. `bc2adv ctrl-reset [--count N --interval S]` sends it and prints `ctrl_resets` before and after.
 
 **STATS_RSP** has 60 bytes instead of 40 for a host that announced minor >= 3 (60 + TYPE + SEQ = LEN 62, the
 frame maximum). Five more `u32` follow `gatt_drops` (zeroed by HELLO and `GET_STATS reset = 1`):
@@ -802,7 +806,7 @@ Produced with `tools/bc2adv.py` and checked byte-exact by `test/host/test_tuning
 | Frame | Bytes |
 |-------|-------|
 | HELLO seq 28, proto 1.3, keep-alive 1000 | `B2 06 01 1C 01 03 E8 03 A6 1C` |
-| HELLO_RSP seq 28: proto 1.3, fw 0.4.2, 5 sets, 24/27, interval 32..16384, keep-alive 1000, id 24:0A:BC:11:22:33, GATT block `07 04 38 1F 04`, shaper block `03 10 05` (35 bytes) | `B2 25 81 1C 42 43 32 41 44 56 00 01 03 00 04 02 05 18 1B 20 00 00 40 E8 03 24 0A BC 11 22 33 07 04 38 1F 04 03 10 05 EE 44` |
+| HELLO_RSP seq 28: proto 1.3, fw 0.4.3, 5 sets, 24/27, interval 32..16384, keep-alive 1000, id 24:0A:BC:11:22:33, GATT block `07 04 38 1F 04`, shaper block `03 10 05` (35 bytes) | `B2 25 81 1C 42 43 32 41 44 56 00 01 03 00 04 03 05 18 1B 20 00 00 40 E8 03 24 0A BC 11 22 33 07 04 38 1F 04 03 10 05 ED 73` |
 | SET_TUNING seq 29, SHAPER_MODE = 2 | `B2 07 22 1D 04 02 00 00 00 9A C8` |
 | SET_TUNING seq 30, MIN_SENDS = 5 | `B2 07 22 1E 06 05 00 00 00 D4 13` |
 | GET_TUNING seq 31, SHAPER_STATE | `B2 03 21 1F 08 AF 3C` |
@@ -850,21 +854,51 @@ version stays 1.3. A firmware older than 0.4.1 answers `ACK(GET_DIAG, UNKNOWN_CM
 | 47 | 1 | reset_reason | firmware 0.4.2: `esp_reset_reason()` of the last boot (1 power-on, 3 software, 4 panic, 6 task watchdog, 9 brownout ...) |
 | 48 | 2 | boot_count | firmware 0.4.2: boots since power-on (RTC memory, so a software reset or crash counts, a power-on starts at 1) |
 | 50 | 2 | transient | firmware 0.4.2: adapter calls that hit a momentary memory shortage (HCI error 0x07, host ENOMEM) and were retried: a whole start (retried once) or a `set_data` (retried with the pause ladder below); a retry that works is not a `ble_error`. A start whose `set_data` used its ladder and then failed can count twice |
-| 52 | 2 | ctrl_resets | firmware 0.4.2: BLE controller resets the adapter performed because HCI 0x07 became persistent (see below) |
+| 52 | 2 | ctrl_resets | firmware 0.4.2: BLE controller resets the adapter performed because HCI 0x07 became persistent (see below), since 0.4.3 also those of the bench hook (tuning key 9) |
 | 54 | 2 | heap_free_kb | firmware 0.4.2: free heap in KiB now |
 | 56 | 4 | heap_min | firmware 0.4.2: lowest free heap since boot |
 
-**Transient memory errors (0.4.2).** The controller answers a configure / set_data burst with HCI error 0x07 (rc 519 =
-0x200 + 7) when it cannot get the memory at that moment. Two retry levels exist. First, `set_data` (in a start, an in-place
-update and the update fallback) is retried up to 5 times with growing pauses (1, 2, 4, 8, 16 ms, 31 ms in total; pauses
-below 5 ms busy-wait, longer ones sleep); a shortage that outlasts all of them resets the controller at once (see below).
-Slot lanes of the shaper do not retry an in-place update (the next slot carries the new data). Second, a start that fails
-with such an error is retried once as a whole: the adapter removes the instance, waits 10 ms and configures it once more
-from scratch (never through the reuse path). Only if that retry fails too the start counts as an error of the lane
-(`ble_errors`, back-off, circuit breaker as before). The first failure stays visible in the "most frequent failures" list. The bench showed that the controller can also degrade for good after minutes of clean running (a large share of all `set_data` calls then fails, `stop_all` does
-not help). When 16 of the last 64 `set_data` calls hit HCI 0x07 the adapter resets the controller through the host (HCI
-Reset, `ctrl_resets` counts it): all instances vanish, the running lanes are reported as failed so the shaper starts their
-sets again, GATT links drop like after any controller reset. A stop that returns rc 2 (`BLE_HS_EALREADY`) means "was not advertising any more" and is not an error.
+**Transient memory errors (0.4.2, completed in 0.4.3).** The controller answers a configure / set_data burst with HCI error 0x07
+(rc 519 = 0x200 + 7) when it cannot get the memory at that moment. Two retry levels exist. First, `set_data` (in a start, an
+in-place update and the update fallback) is retried up to 5 times with growing pauses of 1, 2, 4, 8 and 16 ms. Pauses below
+5 ms busy-wait (1 + 2 + 4 = 7 ms); the 8 ms and the 16 ms rung sleep, and with the 100 Hz FreeRTOS tick (10 ms) both are one
+tick that ends at the next tick edge (0 - 10 ms). The whole ladder therefore takes **about 27 ms at most**, not 31 ms (the
+0.4.2 text said 31). Slot lanes of the shaper do not retry an in-place update (the next slot carries the new data). Second, a
+start that fails with such an error is retried once as a whole: the adapter removes the instance, waits one tick (0 - 10 ms) and
+configures it once more from scratch (never through the reuse path). Only if that retry fails too the start counts as an error
+of the lane (`ble_errors`, back-off, circuit breaker as before). The first failure stays visible in the "most frequent
+failures" list. A start whose `set_data` used its ladder and then failed counts twice in `transient`.
+
+**Controller reset (0.4.2, rewritten in 0.4.3).** The bench showed that the controller can also degrade for good after minutes of clean
+running (a large share of all `set_data` calls then fails, `stop_all` does not help). When the ladder is used up, or 16 of the
+last 64 `set_data` calls hit HCI 0x07, the adapter resets the controller through the host (HCI Reset, `ctrl_resets` counts it).
+The reset runs in the NimBLE host task and is **asynchronous**: every instance vanishes, GATT links and the scan end like after
+any controller reset, and until the host has synced again (normally a few ms) the adapter transmits nothing.
+
+- *No error while it runs.* A start or update that meets the reset window is answered internally with "resetting" (rc 0xFFFE, never
+  sent to a host). It is not a `ble_error`, not a lane failure for the circuit breaker, not a `fail_streak` of a virtual set and
+  it is not retried by waiting: the core task also serves USB requests, stops and the keep-alive, so it never sleeps for the sync.
+  The shaper keeps the set and asks again at its next round; the adapter wakes the core task when the sync is back. A reset
+  that took part of a slot does not count against the set either.
+- *Endless not-synced state.* If the sync has not come back after **1 s**, the window is over: starts now fail as "not synced"
+  (rc 0xFFFF, visible as the last failure of GET_DIAG), count as `ble_errors` and in the lane breaker, sets are dropped after
+  three failures like for any other error, and a stop of a lane then reports "may still advertise", which makes the core reset the
+  chip. Independently, 12 failed scheduler starts in a row on all lanes together (no start worked in between) request a chip
+  reset through the circuit breaker (same reset loop guard as before), so the fault cannot persist.
+- *Stops win.* SET_STOP, STOP_ALL, HELLO, the keep-alive timeout and the button work inside the window like outside: the stop
+  needs no NimBLE call (the HCI reset ends all advertising), the set is removed from the shaper, and nothing is started
+  before the sync. A set that was waiting for the sync is simply forgotten. In shaped mode a SET_STOP still flushes the last
+  data of the set with the normal rules (`STOP_FLUSH_MAX_MS`), STOP_ALL, HELLO, keep-alive and button drop pending stops.
+- *Direct mode (up to 5 sets): the firmware restarts the sets itself* (0.4.2 sent `EVT_SET_STOPPED(1)` for each of them, and
+  a host restarted a set only once and otherwise with the next changed value). The parameters and the newest data of the set
+  are kept; when the host is synced the set gets a lane again, so the host sees neither `EVT_SET_STOPPED` nor an error. A SET_UPDATE
+  or a SET_START that arrives inside the window is accepted (ACK `OK`) and takes effect with the restart. If the restart itself
+  fails the set is dropped with `EVT_SET_STOPPED(1)` as for any other error.
+- *Rate guard.* An automatic controller reset is refused when the previous one started less than **10 s** ago (the bench
+  needed 6 - 9 in 30 minutes, one per 3 - 5 minutes). A refused reset changes nothing: the failing calls keep failing as ordinary
+  errors (`ble_errors`), and the 12-failure rule above asks for a chip reset after about a second (at most 3 in a row, then
+  `breaker_suspended`, section 24). So a shortage that a controller reset does not cure can neither loop nor hide. The bench
+  hook below is not rate limited.
 
 Operations: 1 configure, 2 set_addr, 3 set_data (start), 4 rsp_set_data, 5 start, 6 stop, 7 remove,
 8 update_set_data (in-place update), 9 update_fallback (stop / set_data / start of a direct set), 10 restart (after

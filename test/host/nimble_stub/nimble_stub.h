@@ -46,6 +46,19 @@ void nstub_poison_lane(int lane, int rc);
 /** While set, every stop() of a running instance also lets its run terminate (the event is queued) just before it disables it. */
 void nstub_terminate_during_stop(bool on);
 
+/**
+ * ble_hs_sched_reset() finishes after @p ms simulated milliseconds (default 0 = the sync callback runs inside the call).
+ * UINT32_MAX = never (the host does not come back). While the sync is pending every GAP call fails with
+ * BLE_HS_ENOTSYNCED, like ble_gap.c does when ble_hs_is_enabled / sync is missing.
+ */
+void nstub_set_sync_delay(uint32_t ms);
+
+/** True while a controller reset waits for its sync. */
+bool nstub_sync_pending(void);
+
+/** Simulated time in ms since nstub_reset() (what esp_timer_get_time() returns, in ms). */
+uint32_t nstub_now_ms(void);
+
 /** The chip resets: instances, queued events and faults are gone (what the circuit breaker is for). */
 void nstub_chip_reset(void);
 

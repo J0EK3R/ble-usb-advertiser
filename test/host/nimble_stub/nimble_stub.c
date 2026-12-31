@@ -57,6 +57,9 @@ static struct {
     int chip_resets;
     int host_resets;
     bool terminate_during_stop;
+    uint32_t sync_delay;       /* ms until the sync after ble_hs_sched_reset(), 0 = synchronous */
+    bool sync_pending;         /* a controller reset waits for its sync */
+    uint32_t sync_due_ms;
 } g;
 
 struct ble_hs_cfg_s ble_hs_cfg;
@@ -87,10 +90,13 @@ void nstub_reset(uint32_t seed)
     g.pool_free = g.pool_min = POOL_SIZE;
     g.chip_resets = 0;
     g.host_resets = 0;
+    g.sync_delay = 0;
+    g.sync_pending = false;
 }
 
 void nstub_sync(void)
 {
+    g.sync_pending = false;
     if (ble_hs_cfg.sync_cb != NULL) {
         ble_hs_cfg.sync_cb();
     }
@@ -129,8 +135,17 @@ void ble_hs_sched_reset(int reason)
     (void)reason;
     clear_chip();
     g.host_resets++;
-    nstub_sync();
+    if (g.sync_delay == 0) {
+        nstub_sync();
+        return;
+    }
+    g.sync_pending = true;                              /* the host task is still busy with HCI Reset + sync */
+    g.sync_due_ms = g.sync_delay == UINT32_MAX ? 0 : g.now_ms + g.sync_delay;
 }
+
+void nstub_set_sync_delay(uint32_t ms) { g.sync_delay = ms; }
+bool nstub_sync_pending(void) { return g.sync_pending; }
+uint32_t nstub_now_ms(void) { return g.now_ms; }
 
 int nstub_host_resets(void) { return g.host_resets; }
 int nstub_chip_resets(void) { return g.chip_resets; }
@@ -194,6 +209,9 @@ void nstub_tick(uint32_t ms)
 {
     for (uint32_t t = 0; t < ms; t++) {
         g.now_ms++;
+        if (g.sync_pending && g.sync_delay != UINT32_MAX && (int32_t)(g.now_ms - g.sync_due_ms) >= 0) {
+            nstub_sync();                              /* the host task finished the reset */
+        }
         for (uint8_t i = 0; i < INSTANCES; i++) {
             if (g.inst[i].ctrl_on && g.inst[i].ms_left > 0 && --g.inst[i].ms_left == 0) {
                 controller_terminated(i);
@@ -255,6 +273,9 @@ int ble_gap_ext_adv_configure(uint8_t instance, const struct ble_gap_ext_adv_par
                               int8_t *selected_tx_power, ble_gap_event_fn *cb, void *cb_arg)
 {
     int rc;
+    if (g.sync_pending) {
+        return BLE_HS_ENOTSYNCED;
+    }
     if (instance >= INSTANCES) {
         return BLE_HS_EINVAL;
     }
@@ -279,6 +300,9 @@ int ble_gap_ext_adv_set_addr(uint8_t instance, const ble_addr_t *addr)
 {
     int rc;
     (void)addr;
+    if (g.sync_pending) {
+        return BLE_HS_ENOTSYNCED;
+    }
     if (instance >= INSTANCES) {
         return BLE_HS_EINVAL;
     }
@@ -292,7 +316,9 @@ int ble_gap_ext_adv_set_addr(uint8_t instance, const ble_addr_t *addr)
 static int set_data_common(uint8_t instance, struct os_mbuf *data, nstub_fn_t fn, bool need_scannable)
 {
     int rc = 0;
-    if (instance >= INSTANCES) {
+    if (g.sync_pending) {
+        rc = BLE_HS_ENOTSYNCED;
+    } else if (instance >= INSTANCES) {
         rc = BLE_HS_EINVAL;
     } else if (injected(fn, &rc)) {
         /* controller error */
@@ -318,6 +344,9 @@ int ble_gap_ext_adv_start(uint8_t instance, int duration, int max_events)
 {
     int rc;
     (void)duration;
+    if (g.sync_pending) {
+        return BLE_HS_ENOTSYNCED;
+    }
     if (instance >= INSTANCES || max_events < 0 || max_events > 0xFF) {
         return BLE_HS_EINVAL;
     }
@@ -340,6 +369,9 @@ int ble_gap_ext_adv_start(uint8_t instance, int duration, int max_events)
 int ble_gap_ext_adv_stop(uint8_t instance)
 {
     int rc;
+    if (g.sync_pending) {
+        return BLE_HS_ENOTSYNCED;
+    }
     if (instance >= INSTANCES || !g.inst[instance].configured) {
         return BLE_HS_EINVAL;
     }
@@ -361,6 +393,9 @@ int ble_gap_ext_adv_stop(uint8_t instance)
 int ble_gap_ext_adv_remove(uint8_t instance)
 {
     int rc;
+    if (g.sync_pending) {
+        return BLE_HS_ENOTSYNCED;
+    }
     if (instance >= INSTANCES) {
         return BLE_HS_EINVAL;
     }
@@ -431,6 +466,8 @@ esp_err_t esp_read_mac(uint8_t *mac, int type)
     memcpy(mac, addr, 6);
     return ESP_OK;
 }
+
+int64_t esp_timer_get_time(void) { return (int64_t)g.now_ms * 1000; }
 
 esp_err_t nimble_port_init(void) { return ESP_OK; }
 void nimble_port_run(void) {}

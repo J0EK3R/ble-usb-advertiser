@@ -100,7 +100,7 @@ static void test_hello_capabilities(void)
         ASSERT_EQ(32, fr.len);
         ASSERT_EQ(BC2_PROTO_MINOR, fr.payload[8]);                       /* proto minor */
         ASSERT_EQ(BC2_FW_MINOR, fr.payload[10]);           /* fw minor */
-        ASSERT_EQ(BC2_FW_PATCH, fr.payload[11]);                      /* fw patch (0.4.2) */
+        ASSERT_EQ(BC2_FW_PATCH, fr.payload[11]);                      /* fw patch (0.4.3) */
         ASSERT_EQ(7, fr.payload[27]);                      /* scan | central | failsafe */
         ASSERT_EQ(MAXES[i], fr.payload[28]);
         ASSERT_EQ(56, fr.payload[29]);

@@ -441,7 +441,9 @@ static void handle_get_tuning(bc2_core_t *core, const bc2_frame_t *fr)
     uint8_t key = 0;
     int32_t value = 0;
     bc2_status_t st = bc2_decode_get_tuning(fr, &key);
-    if (st == BC2_OK) {
+    if (st == BC2_OK && key == BC2_TUNE_BENCH_CTRL_RESET) {
+        st = core->ble.bench_ctrl_reset != NULL ? BC2_OK : BC2_ERR_BAD_PARAM;   /* a trigger: always reads 0 */
+    } else if (st == BC2_OK) {
         st = bc2_tuning_get(&core->tuning, key, &value);
     }
     const uint32_t v = (uint32_t)value;
@@ -450,13 +452,30 @@ static void handle_get_tuning(bc2_core_t *core, const bc2_frame_t *fr)
     send_ack(core, fr->seq, fr->type, st, extra, st == BC2_OK ? sizeof(extra) : 0u);
 }
 
+/**
+ * Tuning key BENCH_CTRL_RESET: value 1 resets the BLE controller now (bench tests with real hubs), value 0 does nothing.
+ * BAD_PARAM for other values or an adapter without the hook, BUSY if no reset could start (host not synced, one already running).
+ */
+static bc2_status_t bench_ctrl_reset(bc2_core_t *core, int32_t value)
+{
+    if (core->ble.bench_ctrl_reset == NULL || (value != 0 && value != 1)) {
+        return BC2_ERR_BAD_PARAM;
+    }
+    if (value == 1 && !core->ble.bench_ctrl_reset(core->ble.ctx)) {
+        return BC2_ERR_BUSY;
+    }
+    return BC2_OK;
+}
+
 /** SET_TUNING: range check, then take over; ACK extra = key u8, applied value i32. */
 static void handle_set_tuning(bc2_core_t *core, const bc2_frame_t *fr)
 {
     uint8_t key = 0;
     int32_t value = 0;
     bc2_status_t st = bc2_decode_set_tuning(fr, &key, &value);
-    if (st == BC2_OK) {
+    if (st == BC2_OK && key == BC2_TUNE_BENCH_CTRL_RESET) {
+        st = bench_ctrl_reset(core, value);
+    } else if (st == BC2_OK) {
         st = bc2_tuning_apply(&core->tuning, key, value);
     }
     const uint32_t v = (uint32_t)value;

@@ -86,19 +86,22 @@ limits"). The host never hard-codes the value: it reads `max_conns` from HELLO_R
 Reminder: the hubs must be put into a safe state before the checks (wheels free, nothing connected to the motors) because
 motors may keep running after the link drops (G10).
 
-## H: shaper (virtual sets, firmware 0.4.2), optional hardware checks
+## H: shaper (virtual sets, firmware 0.4.3), optional hardware checks
 
 No result is required for the host tests; these steps need the real stick (and a sniffer such as the nRF sniffer for H3).
 
 | # | Precondition | Action | Expected result | Result |
 |---|--------------|--------|-----------------|--------|
-| H1 | Firmware 0.4.2 flashed | `bc2adv hello` | proto 1.3, `shaper_flags` 3, `max_virtual_sets` 16, `physical_sets` 5; `bc2adv tuning` lists the keys 4-8 | |
+| H1 | Firmware 0.4.3 flashed | `bc2adv hello` | proto 1.3, `shaper_flags` 3, `max_virtual_sets` 16, `physical_sets` 5; `bc2adv tuning` lists the keys 4-8 (key 9, the bench hook, is not listed) | |
 | H2 | H1 | `bc2adv shaper --sets 5 --seconds 10`, then `--sets 8`, then `--sets 16` | 5 sets: `shaper_slots` 0 and `shaper_state` 0 (direct). 8 and 16 sets: `shaper_state` 1, `shaper_slots` roughly `5 * 25 * seconds`, `shaper_completes` close to it, `shaper_slot_timeouts` 0, `shaper_gap_ms_max` below about 200 ms, `ble_errors` 0 | |
 | H3 | H2, sniffer | Sniff the 8 and 16 set runs | Every set is seen at least every 200 ms; changed data appears within one round and is repeated at least `MIN_SENDS` times; slots are about 40 ms | |
 | H4 | H2 | Run `shaper --sets 8`, press the button / kill the tool during the run | All lanes silent at once (sniffer), no set reappears; a new HELLO starts direct again (`shaper_state` 0) | |
 | H5 | H2 | `bc2adv tuning shaper_mode 2`, then `shaper --sets 2` with two toys | Two real hubs still follow their updates while time-shared (bench hubs); compare with `shaper_mode 1` | |
 | H6 | H5 | Stop one of 6 BC2 devices while the others move | The stop telegram is delivered (the device stops), `shaper_stop_late` stays 0 | |
-| H7 | none (host) | `cmake -S test/host -B build-host && cmake --build build-host && ctest --test-dir build-host` | All 8 tests pass, among them the `stress_*` cases: shaper on the real BLE adapter against the simulated NimBLE (stale completion after stop, update-fallback race, ghost instance, poisoned lane, 20 random seeds x 200 s). They failed on 0.4.0 (a lane idle in the shaper while its instance transmitted) | |
+| H7 | none (host) | `cmake -S test/host -B build-host && cmake --build build-host && ctest --test-dir build-host` | All tests pass (`bc2_tests` and 31 `stress_*` cases), among them the `stress_*` cases: shaper on the real BLE adapter against the simulated NimBLE (stale completion after stop, update-fallback race, ghost instance, poisoned lane, 20 random seeds x 200 s). They failed on 0.4.0 (a lane idle in the shaper while its instance transmitted) | |
 | H8 | H2 | `bc2adv diag` after the H2 runs | `last failure none` or only entries explained by the test, `mbuf_free_min` >= 4, `lane_resets` 0, `breaker_resets` 0, `breaker_suspended` 0 | |
 | H9 | H2, USB-only stick, BC2 not connected | `bc2adv stress --minutes 30 --min-sets 6 --max-sets 16 --seed 1` (and `--seed 2`), then 10 min idle with 16 sets running | exit code 0: `ble_errors` stays 0, `shaper_slot_timeouts` 0, `mbuf_free_min` >= 4, `lane_resets` 0, `breaker_resets` 0 and `breaker_suspended` 0 during the whole run; the CSV log is kept with the results | |
 | H10 | host tests green | `ctest --test-dir build-host` | `stress_h1_termination_during_stop` (guard marker posted after stop / remove) and `test_breaker_reset_loop_guard` (3 breaker resets, then suspended, GET_DIAG bytes 45 / 46) pass | |
+| H11 | host tests green | `ctest --test-dir build-host -R 'ctrl_reset\|core_'` | The reset runs asynchronously in the simulated host (`nstub_set_sync_delay`): sync after 50 ms and 400 ms without `ble_error` / `fail_streak` / dropped set, a sync that never comes is reported after 1 s and ends in a chip reset, stops (SET_STOP, STOP_ALL, HELLO, keep-alive timeout, button) inside the window leave nothing on air, direct sets are restarted by the firmware, the rate guard refuses a second reset within 10 s | |
+| H12 | H2, 3 BC2 hubs on direct sets (up to 5 sets) | Run the hubs (motors free), then `bc2adv ctrl-reset --count 3 --interval 5` | Each hub keeps running or resumes within about a second without the host restarting anything; no `EVT_SET_STOPPED`; `bc2adv diag` shows `ctrl_resets` +3, `ble_errors` 0. Note how long the telegrams stop on air (sniffer) and whether the hubs notice | |
+| H13 | H2 | `bc2adv ctrl-reset` twice within 10 s, then the stress run `bc2adv stress --minutes 30 --seed 1 --max-ctrl-resets 12` | The hook is not rate limited (both resets happen); the stress run passes with at most 12 controller resets and `ble_errors` 0 (the summary line shows `ctrl_resets` and `transient`) | |
