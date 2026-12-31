@@ -533,7 +533,7 @@ static bool op_stop(void *ctx, uint8_t id)
     s_inst[id].cfg_valid = false;                    /* the instance is removed below */
     s_done &= ~(1u << id);
     if (limited_run) {
-        s_inst[id].guard = true;                     /* a completion of this run may still be queued in the host task */
+        s_inst[id].guard = true;                     /* from now on completions of this lane are stale ... */
         s_inst[id].stop_seq++;
         if (!s_inst[id].marker_queued) {
             s_inst[id].marker_queued = true;
@@ -542,15 +542,18 @@ static bool op_stop(void *ctx, uint8_t id)
         }
     }
     portEXIT_CRITICAL(&s_mux);
-    if (post_marker) {
-        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_guard_ev[id]);   /* behind every queued completion */
-    }
     int rc = note_rc(BC2_DIAG_OP_STOP, id, ble_gap_ext_adv_stop(id));
-    if (rc != 0 && rc != BLE_HS_EALREADY) {
-        return false;                                /* may still be advertising: core retries / resets */
+    bool ok = rc == 0 || rc == BLE_HS_EALREADY;
+    if (ok) {
+        rc = note_rc(BC2_DIAG_OP_REMOVE, id, ble_gap_ext_adv_remove(id));   /* free the instance for new parameters */
+        ok = rc == 0 || rc == BLE_HS_EALREADY || rc == BLE_HS_ENOENT;
     }
-    rc = note_rc(BC2_DIAG_OP_REMOVE, id, ble_gap_ext_adv_remove(id));   /* free the instance for new parameters */
-    return rc == 0 || rc == BLE_HS_EALREADY || rc == BLE_HS_ENOENT;
+    if (post_marker) {
+        /* ... until the marker: posted only AFTER stop / remove, so a termination that the controller generated
+         * while those calls were in flight is queued before it and classified stale as well. */
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_guard_ev[id]);
+    }
+    return ok;                                       /* false: may still be advertising, core retries / resets */
 }
 
 static bool op_take_failure(void *ctx, uint8_t *id, uint8_t *reason)
