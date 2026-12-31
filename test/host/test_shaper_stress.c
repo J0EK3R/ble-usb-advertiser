@@ -132,7 +132,11 @@ static int check_invariants(void)
         }
     }
     if (g_rig.stats.ble_errors != 0) {
-        printf("  ble_errors = %u\n", (unsigned)g_rig.stats.ble_errors);
+        bc2_diag_t d;
+        memset(&d, 0, sizeof(d));
+        g_rig.ble->get_diag(g_rig.ble->ctx, &d);
+        printf("  ble_errors = %u (last failing call: op %u rc %u lane %u)\n", (unsigned)g_rig.stats.ble_errors,
+               d.last_op, d.last_rc, d.last_lane);
         return 1;
     }
     if (g_rig.stats.shaper_slot_timeouts != 0) {
@@ -276,7 +280,7 @@ static int case_h4_ghost_instance_heals(void)
     CHECK(rig_start(6, 0x05) == BC2_OK && rig_start(7, 0x05) == BC2_OK);   /* other kind: no reuse, full configure */
     CHECK(rig_start(8, 0x05) == BC2_OK && rig_start(9, 0x05) == BC2_OK && rig_start(10, 0x05) == BC2_OK);
     rig_run(600);
-    CHECK(g_rig.stats.ble_errors <= 2);             /* healed at the latest on the second try ... */
+    CHECK(g_rig.stats.ble_errors == 0);             /* healed in place by the start itself (no error reaches the shaper) ... */
     CHECK(check_invariants_no_errors() == 0);      /* ... and no lane transmits without being leased */
     return 0;
 }
@@ -382,8 +386,8 @@ static int random_run(uint32_t seed, uint32_t ms)
 
 static int case_random(void)
 {
-    for (uint32_t seed = 1; seed <= 8; seed++) {
-        if (random_run(seed, 60000) != 0) {
+    for (uint32_t seed = 1; seed <= 20; seed++) {
+        if (random_run(seed, 200000) != 0) {
             return 1;
         }
         printf("  seed %u ok: %u slots, %u completes, %d chip resets\n", (unsigned)seed, (unsigned)g_rig.stats.shaper_slots,

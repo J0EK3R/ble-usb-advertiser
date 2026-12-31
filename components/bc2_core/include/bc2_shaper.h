@@ -41,6 +41,10 @@ extern "C" {
 #define BC2_SHAPER_SLOT_MARGIN_MS 25u
 /** Consecutive failed slot starts after which a virtual set is dropped (EVT_SET_STOPPED). */
 #define BC2_SHAPER_FAIL_LIMIT 3u
+/** After a failed start the scheduler leaves that lane alone for this long (bounds the error rate to 10/s per lane). */
+#define BC2_SHAPER_LANE_RETRY_MS 100u
+/** Consecutive failed scheduler starts on one lane after which the chip is reset (circuit breaker, whatever the cause). */
+#define BC2_SHAPER_LANE_FAIL_LIMIT 8u
 
 /** State of one physical lane. */
 typedef enum {
@@ -59,6 +63,9 @@ typedef struct {
     uint32_t slot_deadline_ms;     /**< SLOT: stop the lane if no completion arrived until then */
     uint8_t events;                /**< SLOT: advertising events of the slot (credit when it is confirmed) */
     bool slot_counts;              /**< false once the data changed during the slot (no credit for it) */
+    uint8_t fail_streak;           /**< consecutive failed scheduler starts on this lane (circuit breaker) */
+    uint32_t retry_at_ms;          /**< the scheduler does not start anything here before this time (after a failure) */
+    bool retry_wait;               /**< @c retry_at_ms is valid */
 } bc2_lane_t;
 
 /** One virtual set: the shaper-owned copy of what the host started. */

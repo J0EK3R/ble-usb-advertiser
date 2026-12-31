@@ -69,6 +69,33 @@ static void lane_stop(bc2_shaper_t *s, uint8_t lane)
     s->lane[lane].configured = false;
 }
 
+/**
+ * A scheduler start on @p lane failed: keep the scheduler away from the lane for BC2_SHAPER_LANE_RETRY_MS and, after
+ * BC2_SHAPER_LANE_FAIL_LIMIT failures in a row, request a chip reset. The reset is the safety net for any state of
+ * the controller / host that only a reboot cures: the endless error loop can no longer persist.
+ */
+static void lane_start_failed(bc2_shaper_t *s, uint8_t lane, uint32_t now_ms)
+{
+    bc2_lane_t *l = &s->lane[lane];
+    s->stats->ble_errors++;
+    l->retry_at_ms = now_ms + BC2_SHAPER_LANE_RETRY_MS;
+    l->retry_wait = true;
+    if (++l->fail_streak >= BC2_SHAPER_LANE_FAIL_LIMIT) {
+        l->fail_streak = 0;
+        s->resets++;                              /* consumed by the core: hard reset, host reconnects */
+        if (s->lane_resets < 0xFFFFu) {
+            s->lane_resets++;
+        }
+    }
+}
+
+/** True if the scheduler may start something on @p lane now (idle and not in its back-off after a failure). */
+static bool lane_available(const bc2_shaper_t *s, uint8_t lane, uint32_t now_ms)
+{
+    const bc2_lane_t *l = &s->lane[lane];
+    return l->state == BC2_LANE_IDLE && !(l->retry_wait && earlier(now_ms, l->retry_at_ms));
+}
+
 /** Count the sets of the host view (running) and of the pending stops. */
 static void count_sets(const bc2_shaper_t *s, unsigned *running, unsigned *stopping)
 {
@@ -127,6 +154,8 @@ static bc2_status_t start_on_lane(bc2_shaper_t *s, uint8_t lane, uint8_t id, boo
         return st;
     }
     l->configured = true;
+    l->fail_streak = 0;                           /* a start worked: the lane is healthy (circuit breaker) */
+    l->retry_wait = false;
     memcpy(l->profile_key, key, sizeof(key));
     l->cfg_interval = p.interval;
     l->state = slot ? BC2_LANE_SLOT : BC2_LANE_DIRECT;
@@ -147,14 +176,14 @@ static bc2_status_t start_on_lane(bc2_shaper_t *s, uint8_t lane, uint8_t id, boo
  * Choose a free lane for a direct start: lane == id if free, otherwise the lowest free one.
  * @return lane number or -1
  */
-static int find_free_lane(const bc2_shaper_t *s, uint8_t id)
+static int find_free_lane(const bc2_shaper_t *s, uint8_t id, uint32_t now_ms)
 {
     const uint8_t n = lane_count(s);
-    if (id < n && s->lane[id].state == BC2_LANE_IDLE) {
+    if (id < n && lane_available(s, id, now_ms)) {
         return id;
     }
     for (uint8_t i = 0; i < n; i++) {
-        if (s->lane[i].state == BC2_LANE_IDLE) {
+        if (lane_available(s, i, now_ms)) {
             return i;
         }
     }
@@ -340,12 +369,12 @@ static void assign_direct(bc2_shaper_t *s, const bc2_tuning_t *t, uint32_t now_m
         if (!v->active || v->lane >= 0) {
             continue;
         }
-        const int lane = find_free_lane(s, i);
+        const int lane = find_free_lane(s, i, now_ms);
         if (lane < 0) {
             continue;                             /* a slot is still finishing, try again at its completion */
         }
         if (start_on_lane(s, (uint8_t)lane, i, false, t, now_ms, NULL, NULL) != BC2_OK) {
-            s->stats->ble_errors++;
+            lane_start_failed(s, (uint8_t)lane, now_ms);
             drop_vset(s, i);
         }
     }
@@ -355,8 +384,8 @@ static void assign_direct(bc2_shaper_t *s, const bc2_tuning_t *t, uint32_t now_m
 static void fill_slots(bc2_shaper_t *s, const bc2_tuning_t *t, uint32_t now_ms)
 {
     for (uint8_t lane = 0; lane < lane_count(s); lane++) {
-        if (s->lane[lane].state != BC2_LANE_IDLE) {
-            continue;
+        if (!lane_available(s, lane, now_ms)) {
+            continue;                             /* busy, or backing off after a failed start */
         }
         const int id = pick_candidate(s, t, now_ms);
         if (id < 0) {
@@ -372,7 +401,7 @@ static void fill_slots(bc2_shaper_t *s, const bc2_tuning_t *t, uint32_t now_ms)
             }
             continue;
         }
-        s->stats->ble_errors++;
+        lane_start_failed(s, lane, now_ms);
         v->last_served_ms = now_ms;               /* let the others have their turn before retrying */
         if (++v->fail_streak >= BC2_SHAPER_FAIL_LIMIT) {
             drop_vset(s, (uint8_t)id);
@@ -415,7 +444,7 @@ bc2_status_t bc2_shaper_start(bc2_shaper_t *s, uint8_t id, const bc2_set_params_
         enter_shaped(s, now_ms);
     }
     if (!s->shaped) {
-        const int lane = find_free_lane(s, id);
+        const int lane = find_free_lane(s, id, now_ms);
         if (lane >= 0) {
             store_start(s, id, p, now_ms);       /* direct: exactly today's adapter call */
             const bc2_status_t st = start_on_lane(s, (uint8_t)lane, id, false, t, now_ms, applied_tx, rc);

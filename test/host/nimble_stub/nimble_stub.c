@@ -39,6 +39,7 @@ typedef struct {
 /** A termination event travelling from the controller to the host task. */
 typedef struct {
     uint8_t lane;
+    struct ble_npl_event *marker;   /* != NULL: not a termination but an npl event the adapter queued */
     uint32_t due_ms;
 } event_t;
 
@@ -148,6 +149,7 @@ static void controller_terminated(uint8_t lane)
             due = g.queue[g.queue_len - 1].due_ms;      /* the host task processes events in arrival order */
         }
         g.queue[g.queue_len].due_ms = due;
+        g.queue[g.queue_len].marker = NULL;
         g.queue_len++;
     }
 }
@@ -183,10 +185,14 @@ void nstub_tick(uint32_t ms)
             }
         }
         while (g.queue_len > 0 && (int32_t)(g.now_ms - g.queue[0].due_ms) >= 0) {   /* FIFO: head first */
-            const uint8_t lane = g.queue[0].lane;
+            const event_t head = g.queue[0];
             memmove(&g.queue[0], &g.queue[1], (size_t)(g.queue_len - 1) * sizeof(event_t));
             g.queue_len--;
-            deliver(lane);
+            if (head.marker != NULL) {
+                head.marker->fn(head.marker);
+            } else {
+                deliver(head.lane);
+            }
         }
     }
 }
@@ -368,6 +374,35 @@ int ble_gap_terminate(uint16_t conn_handle, uint8_t hci_reason)
     (void)hci_reason;
     return 0;
 }
+
+/* ---- host task event queue (nimble_npl) ---- */
+
+void ble_npl_event_init(struct ble_npl_event *ev, ble_npl_event_fn *fn, void *arg)
+{
+    ev->fn = fn;
+    ev->arg = arg;
+}
+
+void *ble_npl_event_get_arg(struct ble_npl_event *ev) { return ev->arg; }
+
+/** Append an event behind everything that is queued; it is processed as soon as the host task reaches it. */
+void ble_npl_eventq_put(struct ble_npl_eventq *evq, struct ble_npl_event *ev)
+{
+    (void)evq;
+    if (g.queue_len >= QUEUE_MAX) {
+        return;
+    }
+    uint32_t due = g.now_ms;
+    if (g.queue_len > 0 && (int32_t)(due - g.queue[g.queue_len - 1].due_ms) < 0) {
+        due = g.queue[g.queue_len - 1].due_ms;          /* FIFO: never overtakes an event that is still in flight */
+    }
+    g.queue[g.queue_len].lane = 0;
+    g.queue[g.queue_len].marker = ev;
+    g.queue[g.queue_len].due_ms = due;
+    g.queue_len++;
+}
+
+struct ble_npl_eventq *nimble_port_get_dflt_eventq(void) { return NULL; }
 
 /* ---- port / platform glue ---- */
 

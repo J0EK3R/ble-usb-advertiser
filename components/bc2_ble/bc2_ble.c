@@ -13,6 +13,13 @@
  * advertisement has reason 0 and a connection handle). The adapter queues the lane in a bit mask that the
  * shaper polls with take_done() and wakes the core task through the wake callback.
  *
+ * Stale completions: NimBLE clears its per-instance "advertising" state when it PROCESSES the controller's
+ * termination event, not when the controller ends the run. A termination that is still queued in the host task
+ * while the lane is stopped (and maybe started again) would otherwise be taken for the completion of the new
+ * slot, release the lane while it still transmits and make the next start fail with EBUSY / "command
+ * disallowed". op_stop() therefore queues a marker event behind it (the host task works in arrival order):
+ * every completion that is delivered before the marker belongs to a run that was stopped and is ignored.
+ *
  * Threading: bc2_core calls the ops from the USB/core task, NimBLE calls gap_event() from the
  * host task. Shared state is guarded by a short critical section that is never held while
  * calling into NimBLE, so no lock-order problems with the host mutex can arise.
@@ -42,6 +49,10 @@ typedef struct {
     uint8_t flags;        /**< SET_START flags (AD flags bit, PDU type) */
     uint8_t max_events;   /**< event limit the lane was started with (0 = until stopped = not a slot) */
     bool slot;            /**< a limited slot is on air: its ADV_COMPLETE means "slot done" */
+    bool guard;           /**< a marker is queued: completions delivered before it are stale (stopped run) */
+    bool marker_queued;   /**< the guard marker event of this lane is in the host task queue */
+    uint32_t stop_seq;    /**< number of op_stop() calls (a stop while the marker is queued needs a second round) */
+    uint32_t marker_seq;  /**< stop_seq the queued marker was posted for */
     bool cfg_valid;       /**< the NimBLE instance is configured with @c cfg (so a slot may reuse it) */
     struct {
         uint8_t flags;
@@ -66,6 +77,7 @@ static void (*s_wake)(void);                                 /* called after a s
 static volatile bool s_synced;                               /* host synced with the controller */
 static int s_connections;                                    /* currently open (to be terminated) links */
 static uint8_t s_mac[6];                                     /* Bluetooth MAC, display order */
+static struct ble_npl_event s_guard_ev[MAX_SETS];            /* marker events (one per lane, reused) */
 static uint32_t s_fallback_updates;                          /* debug: updates needing stop/set/start */
 
 /** Failure statistics of the adapter, reported by GET_DIAG (guarded by s_mux). */
@@ -214,6 +226,28 @@ static void retry_pending_restarts(void)
 }
 
 /**
+ * Host task: the guard marker of a lane arrived, so every completion queued before the last op_stop() of the lane
+ * has been delivered (and ignored). If the lane was stopped again meanwhile the marker goes round once more.
+ */
+static void guard_marker(struct ble_npl_event *ev)
+{
+    const uint8_t id = (uint8_t)(uintptr_t)ble_npl_event_get_arg(ev);
+    bool again;
+    portENTER_CRITICAL(&s_mux);
+    again = s_inst[id].stop_seq != s_inst[id].marker_seq;
+    if (again) {
+        s_inst[id].marker_seq = s_inst[id].stop_seq;
+    } else {
+        s_inst[id].guard = false;
+        s_inst[id].marker_queued = false;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (again) {
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), ev);
+    }
+}
+
+/**
  * GAP callback of every instance (arg = instance id). The stick does not offer any service:
  * a connection attempt on the connectable ADV_IND is terminated immediately and advertising
  * continues.
@@ -245,6 +279,22 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_ADV_COMPLETE: {
         bool slot;
         portENTER_CRITICAL(&s_mux);
+        if (s_inst[id].guard) {                   /* completion of a run that op_stop() already ended: ignore it */
+            s_diag.stale_events++;
+            const bool running_again = s_inst[id].active;
+            const uint8_t limit = s_inst[id].max_events;
+            portEXIT_CRITICAL(&s_mux);
+            if (running_again) {
+                /* NimBLE cleared its "advertising" state for this instance when it processed the stale event,
+                 * although a newer run is on air. Enabling an enabled instance is legal (the controller restarts
+                 * its event counter): that puts the host state right again. */
+                note_rc(BC2_DIAG_OP_RESTART, id, ble_gap_ext_adv_start(id, 0, limit));
+                portENTER_CRITICAL(&s_mux);
+                s_diag.heals++;
+                portEXIT_CRITICAL(&s_mux);
+            }
+            break;
+        }
         slot = s_inst[id].slot;
         if (slot) {
             s_inst[id].slot = false;
@@ -315,6 +365,7 @@ static void abort_start(uint8_t id)
     s_inst[id].slot = false;
     s_inst[id].cfg_valid = false;
     portEXIT_CRITICAL(&s_mux);
+    ble_gap_ext_adv_stop(id);                        /* a failed start may have left the instance running */
     note_rc(BC2_DIAG_OP_REMOVE, id, ble_gap_ext_adv_remove(id));
 }
 
@@ -379,6 +430,18 @@ static bc2_status_t op_start(void *ctx, uint8_t id, const bc2_set_params_t *p, i
             note_rc(BC2_DIAG_OP_REMOVE, id, ble_gap_ext_adv_remove(id));   /* free the old configuration (best effort) */
         }
         rc = configure_instance(id, p, ad, ad_len, applied_tx);
+        if (rc == BLE_HS_EBUSY) {
+            /* The host believes the instance still advertises although the shaper has no slot on it (a ghost):
+             * silence it, drop the old configuration and configure once more. */
+            ble_gap_ext_adv_stop(id);
+            note_rc(BC2_DIAG_OP_REMOVE, id, ble_gap_ext_adv_remove(id));
+            rc = configure_instance(id, p, ad, ad_len, applied_tx);
+            if (rc == 0) {
+                portENTER_CRITICAL(&s_mux);
+                s_diag.heals++;
+                portEXIT_CRITICAL(&s_mux);
+            }
+        }
         if (rc == 0) {
             portENTER_CRITICAL(&s_mux);
             s_inst[id].cfg_valid = true;
@@ -428,23 +491,22 @@ static bc2_status_t op_update(void *ctx, uint8_t id, uint16_t mfr_id, const uint
     /* Fast path: change the data of the running instance (legal for legacy PDUs). */
     int rc = note_rc(BC2_DIAG_OP_UPDATE_SET_DATA, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
     bool fallback_used = false;
+    if (rc != 0 && max_events > 0) {
+        /* A slot lane: never restart it here. The slot may be over already (its completion still queued), a restart
+         * would start an unaccounted run. The shaper keeps the new data and the next slot sends it. */
+        *rc_out = rc16(rc);
+        return BC2_ERR_BLE_ERROR;
+    }
     if (rc != 0) {
         fallback_used = true;
         /* Fallback: some controllers refuse changes while enabled -> stop, set data, start. */
         s_fallback_updates++;
-        if (max_events > 0) {
-            /* Re-arm the slot: ADV_COMPLETE may already have cleared it (shaper not drained yet). Without
-             * this the restarted, event-limited lane would end in restart_instance() and run unlimited. */
-            portENTER_CRITICAL(&s_mux);
-            s_inst[id].slot = s_inst[id].active;
-            portEXIT_CRITICAL(&s_mux);
-        }
         rc = note_rc(BC2_DIAG_OP_STOP, id, ble_gap_ext_adv_stop(id));
         if (rc == 0 || rc == BLE_HS_EALREADY) {
             rc = note_rc(BC2_DIAG_OP_UPDATE_FALLBACK, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
         }
         if (rc == 0) {
-            rc = note_rc(BC2_DIAG_OP_UPDATE_FALLBACK, id, ble_gap_ext_adv_start(id, 0, max_events));   /* a slot stays a slot (no event limit would never end) */
+            rc = note_rc(BC2_DIAG_OP_UPDATE_FALLBACK, id, ble_gap_ext_adv_start(id, 0, 0));
         }
     }
     if (rc != 0) {
@@ -462,13 +524,27 @@ static bc2_status_t op_update(void *ctx, uint8_t id, uint16_t mfr_id, const uint
 static bool op_stop(void *ctx, uint8_t id)
 {
     (void)ctx;
+    bool post_marker = false;
     portENTER_CRITICAL(&s_mux);
+    const bool limited_run = s_inst[id].max_events > 0;   /* only limited runs end with an ADV_COMPLETE */
     s_inst[id].active = false;                       /* first: no restart from the host task any more */
     s_inst[id].needs_restart = false;
     s_inst[id].slot = false;                         /* an ADV_COMPLETE of the stop is not a finished slot */
     s_inst[id].cfg_valid = false;                    /* the instance is removed below */
     s_done &= ~(1u << id);
+    if (limited_run) {
+        s_inst[id].guard = true;                     /* a completion of this run may still be queued in the host task */
+        s_inst[id].stop_seq++;
+        if (!s_inst[id].marker_queued) {
+            s_inst[id].marker_queued = true;
+            s_inst[id].marker_seq = s_inst[id].stop_seq;
+            post_marker = true;
+        }
+    }
     portEXIT_CRITICAL(&s_mux);
+    if (post_marker) {
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_guard_ev[id]);   /* behind every queued completion */
+    }
     int rc = note_rc(BC2_DIAG_OP_STOP, id, ble_gap_ext_adv_stop(id));
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         return false;                                /* may still be advertising: core retries / resets */
@@ -568,6 +644,9 @@ esp_err_t bc2_ble_init(void)
         return err;
     }
     ble_hs_cfg.sync_cb = on_sync;
+    for (uintptr_t id = 0; id < MAX_SETS; id++) {
+        ble_npl_event_init(&s_guard_ev[id], guard_marker, (void *)id);
+    }
     nimble_port_freertos_init(host_task);
     return ESP_OK;
 }
@@ -583,6 +662,7 @@ void bc2_ble_host_test_reset(void)
 {
     memset(s_inst, 0, sizeof(s_inst));
     memset(s_fail, 0, sizeof(s_fail));
+    memset(s_guard_ev, 0, sizeof(s_guard_ev));
     s_done = 0;
     s_connections = 0;
     s_fallback_updates = 0;
