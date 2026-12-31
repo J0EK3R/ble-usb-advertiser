@@ -421,15 +421,15 @@ typedef struct {
     uint8_t breaker_resets;         /**< consecutive breaker resets kept across resets (RTC memory, cleared on power-on / after 10 min) */
     uint8_t breaker_suspended;      /**< 1 = the breaker would reset the chip again but stays suspended (reset loop guard) */
     uint8_t lane_fail[BC2_DIAG_LANES]; /**< failed slot / direct starts per lane (saturating at 255) */
-    uint8_t reset_reason;           /**< esp_reset_reason_t of the last boot (1 power-on, 3 software, 4 panic, 7 task watchdog ...) */
+    uint8_t reset_reason;           /**< esp_reset_reason_t of the last boot (1 power-on, 3 software, 4 panic, 6 task watchdog ...) */
     uint16_t boot_count;            /**< boots since power-on (RTC memory, survives software resets, saturating) */
-    uint16_t transient;             /**< starts retried after a transient controller / host memory error (HCI 0x07, ENOMEM) */
+    uint16_t transient;             /**< adapter calls (a whole start, or a set_data that hit the shortage on its first try) retried after a transient memory error (HCI 0x07, ENOMEM) */
     uint16_t ctrl_resets;           /**< BLE controller resets the adapter performed because HCI 0x07 became persistent */
     uint16_t heap_free_kb;          /**< free heap in KiB right now (saturating) */
     uint32_t heap_min;              /**< lowest free heap since boot */
 } bc2_diag_t;
 
-/** Build DIAG_RSP (45 bytes, see docs/protocol.md section 27). */
+/** Build DIAG_RSP (60 bytes, see docs/protocol.md section 27). */
 void bc2_encode_diag(bc2_frame_t *out, uint8_t seq, const bc2_diag_t *diag);
 
 /** Build STATS_RSP. */

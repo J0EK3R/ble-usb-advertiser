@@ -849,17 +849,19 @@ version stays 1.3. A firmware older than 0.4.1 answers `ACK(GET_DIAG, UNKNOWN_CM
 | 46 | 1 | breaker_suspended | 1 = the breaker wanted to reset again but the reset loop guard refused (until the next reboot) |
 | 47 | 1 | reset_reason | firmware 0.4.2: `esp_reset_reason()` of the last boot (1 power-on, 3 software, 4 panic, 6 task watchdog, 9 brownout ...) |
 | 48 | 2 | boot_count | firmware 0.4.2: boots since power-on (RTC memory, so a software reset or crash counts, a power-on starts at 1) |
-| 50 | 2 | transient | firmware 0.4.2: starts the adapter retried once after a momentary memory shortage (HCI error 0x07, host ENOMEM); a retry that works is not a `ble_error` |
+| 50 | 2 | transient | firmware 0.4.2: adapter calls that hit a momentary memory shortage (HCI error 0x07, host ENOMEM) and were retried: a whole start (retried once) or a `set_data` (retried with the pause ladder below); a retry that works is not a `ble_error`. A start whose `set_data` used its ladder and then failed can count twice |
 | 52 | 2 | ctrl_resets | firmware 0.4.2: BLE controller resets the adapter performed because HCI 0x07 became persistent (see below) |
 | 54 | 2 | heap_free_kb | firmware 0.4.2: free heap in KiB now |
 | 56 | 4 | heap_min | firmware 0.4.2: lowest free heap since boot |
 
 **Transient memory errors (0.4.2).** The controller answers a configure / set_data burst with HCI error 0x07 (rc 519 =
-0x200 + 7) when it cannot get the memory at that moment. The adapter removes the instance, waits 10 ms and configures it
-once more from scratch (never through the reuse path). Only if the retry fails too the start counts as an error of the lane
-(`ble_errors`, back-off, circuit breaker as before). The first failure stays visible in the "most frequent failures" list.
-`set_data` itself is retried up to 5 times with growing pauses (1, 2, 4, 8, 16 ms); a shortage that outlasts all of them
-resets the controller at once (see below). The bench showed that the controller can also degrade for good after minutes of clean running (a large share of all `set_data` calls then fails, `stop_all` does
+0x200 + 7) when it cannot get the memory at that moment. Two retry levels exist. First, `set_data` (in a start, an in-place
+update and the update fallback) is retried up to 5 times with growing pauses (1, 2, 4, 8, 16 ms, 31 ms in total; pauses
+below 5 ms busy-wait, longer ones sleep); a shortage that outlasts all of them resets the controller at once (see below).
+Slot lanes of the shaper do not retry an in-place update (the next slot carries the new data). Second, a start that fails
+with such an error is retried once as a whole: the adapter removes the instance, waits 10 ms and configures it once more
+from scratch (never through the reuse path). Only if that retry fails too the start counts as an error of the lane
+(`ble_errors`, back-off, circuit breaker as before). The first failure stays visible in the "most frequent failures" list. The bench showed that the controller can also degrade for good after minutes of clean running (a large share of all `set_data` calls then fails, `stop_all` does
 not help). When 16 of the last 64 `set_data` calls hit HCI 0x07 the adapter resets the controller through the host (HCI
 Reset, `ctrl_resets` counts it): all instances vanish, the running lanes are reported as failed so the shaper starts their
 sets again, GATT links drop like after any controller reset. A stop that returns rc 2 (`BLE_HS_EALREADY`) means "was not advertising any more" and is not an error.

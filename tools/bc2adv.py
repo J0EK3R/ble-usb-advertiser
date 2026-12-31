@@ -501,6 +501,8 @@ class Link:
             with self.write_lock:
                 self.seq = (self.seq % 255) + 1
                 seq = self.seq
+                with self.cond:
+                    self.responses.pop(seq, None)    # a late answer of an earlier request that used this SEQ (wrap-around)
                 wire = encode(Frame(type_, seq, payload))
                 self._log("->", wire)
                 t0 = time.perf_counter()
