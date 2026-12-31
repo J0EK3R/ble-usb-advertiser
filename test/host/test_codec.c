@@ -275,6 +275,8 @@ static void test_encode_diag(void)
     d.lane_resets = 9;
     d.lane_fail[0] = 11;
     d.lane_fail[15] = 255;
+    d.breaker_resets = 2;
+    d.breaker_suspended = 1;
     bc2_frame_t f;
     bc2_encode_diag(&f, 7, &d);
     static const uint8_t expect[BC2_DIAG_RSP_LEN] = {
@@ -283,7 +285,8 @@ static void test_encode_diag(void)
         7, 0x04, 0x00, 0x02, 0x00,             /* top 1: remove, rc 4, 2x */
         0, 0, 0, 0, 0,                         /* top 2 unused */
         5, 0, 6, 0, 17, 1, 0, 2, 9, 0,         /* stale, heals, mbuf_free_min, mbuf_alloc_fail, connections, lane_resets */
-        11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255};   /* lane_fail[16] */
+        11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255,    /* lane_fail[16] */
+        2, 1};                                                 /* breaker_resets, breaker_suspended */
     ASSERT_EQ(BC2_MSG_DIAG_RSP, f.type);
     ASSERT_EQ(7, f.seq);
     ASSERT_EQ(BC2_DIAG_RSP_LEN, f.len);

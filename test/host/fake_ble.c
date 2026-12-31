@@ -146,6 +146,8 @@ static uint32_t f_now_us(void *ctx)
 }
 
 static void f_hard_reset(void *ctx) { ((fake_env_t *)ctx)->hard_resets++; }
+static uint8_t f_breaker_resets(void *ctx) { return ((fake_env_t *)ctx)->breaker_count; }
+static void f_breaker_note(void *ctx) { ((fake_env_t *)ctx)->breaker_count++; }
 
 static bool f_write_droppable(void *ctx, const uint8_t *data, size_t len)
 {
@@ -284,12 +286,14 @@ void fake_init_conns(fake_env_t *env, uint8_t max_conns)
 {
     const bool feedback = env->feedback;
     const bool has_diag = env->has_diag;
+    const bool breaker_ops = env->breaker_ops;
     const bc2_diag_t diag = env->diag;          /* chosen by the test before the init call */
     fake_init_no_gatt(env);
     env->gatt_attached = true;
     env->max_conns = max_conns;
     env->feedback = feedback;
     env->has_diag = has_diag;
+    env->breaker_ops = breaker_ops;
     env->diag = diag;
     const bc2_ble_ops_t ble = make_ble_ops(env);
     const bc2_gatt_ops_t gatt = {.ctx = env, .max_conns = g_max_conns, .scan_start = g_scan_start,
@@ -299,7 +303,9 @@ void fake_init_conns(fake_env_t *env, uint8_t max_conns)
                                  .write_cmd = g_write_cmd, .subscribe = g_subscribe,
                                  .poll_event = g_poll_event, .stats = g_stats};
     const bc2_io_ops_t io = {.ctx = env, .write = f_write, .write_droppable = f_write_droppable,
-                             .now_us = f_now_us, .hard_reset = f_hard_reset};
+                             .now_us = f_now_us, .hard_reset = f_hard_reset,
+                             .breaker_resets = env->breaker_ops ? f_breaker_resets : NULL,
+                             .breaker_note = env->breaker_ops ? f_breaker_note : NULL};
     bc2_core_init(&env->core, &ble, &gatt, &io);
 }
 
@@ -312,6 +318,7 @@ void fake_init_no_gatt(fake_env_t *env)
 {
     const bool feedback = env->feedback;
     const bool has_diag = env->has_diag;
+    const bool breaker_ops = env->breaker_ops;
     const bc2_diag_t diag = env->diag;
     memset(env, 0, sizeof(*env));
     env->ready = true;
@@ -320,10 +327,13 @@ void fake_init_no_gatt(fake_env_t *env)
     env->start_fail_data = -1;
     env->feedback = feedback;
     env->has_diag = has_diag;
+    env->breaker_ops = breaker_ops;
     env->diag = diag;
     const bc2_ble_ops_t ble = make_ble_ops(env);
     const bc2_io_ops_t io = {.ctx = env, .write = f_write, .now_us = f_now_us,
-                             .hard_reset = f_hard_reset};
+                             .hard_reset = f_hard_reset,
+                             .breaker_resets = env->breaker_ops ? f_breaker_resets : NULL,
+                             .breaker_note = env->breaker_ops ? f_breaker_note : NULL};
     bc2_core_init(&env->core, &ble, NULL, &io);
 }
 

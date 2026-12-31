@@ -382,7 +382,7 @@ typedef struct {
 /** Number of lanes the diagnostics keep a failure counter for (the protocol maximum of virtual sets). */
 #define BC2_DIAG_LANES 16u
 /** Payload length of DIAG_RSP. */
-#define BC2_DIAG_RSP_LEN 45u
+#define BC2_DIAG_RSP_LEN 47u
 
 /** Adapter operation that failed, as reported in the diagnostics (0 = none). */
 typedef enum {
@@ -418,6 +418,8 @@ typedef struct {
     uint16_t mbuf_alloc_fail;       /**< advertising data that could not be built because no mbuf was free */
     uint8_t connections;            /**< open links of the connectable sets right now */
     uint16_t lane_resets;           /**< chip resets requested by the lane circuit breaker of the shaper */
+    uint8_t breaker_resets;         /**< consecutive breaker resets kept across resets (RTC memory, cleared on power-on / after 10 min) */
+    uint8_t breaker_suspended;      /**< 1 = the breaker would reset the chip again but stays suspended (reset loop guard) */
     uint8_t lane_fail[BC2_DIAG_LANES]; /**< failed slot / direct starts per lane (saturating at 255) */
 } bc2_diag_t;
 

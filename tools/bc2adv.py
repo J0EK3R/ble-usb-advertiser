@@ -46,7 +46,7 @@ MSG_ACK, MSG_HELLO_RSP, MSG_PONG, MSG_SET_STATUS_RSP = 0x80, 0x81, 0x82, 0x83
 MSG_GET_STATS, MSG_GET_TUNING, MSG_SET_TUNING, MSG_STATS_RSP = 0x20, 0x21, 0x22, 0xA2
 # Additive in firmware 0.4.1 (docs/protocol.md section 27): adapter diagnostics
 MSG_GET_DIAG, MSG_DIAG_RSP = 0x23, 0xA3
-DIAG_RSP_LEN, DIAG_LANES = 45, 16
+DIAG_RSP_LEN, DIAG_LANES = 45, 16      # 45 bytes up to the lane counters; 0.4.1 adds 2 more (breaker guard)
 DIAG_OPS = {0: "none", 1: "configure", 2: "set_addr", 3: "set_data", 4: "rsp_set_data", 5: "start", 6: "stop",
             7: "remove", 8: "update_set_data", 9: "update_fallback", 10: "restart"}
 # Protocol 1.3: shaper / virtual sets (docs/protocol.md sections 23-26); key 8 is read only
@@ -121,7 +121,9 @@ def parse_diag(payload):
     return {"last_op": DIAG_OPS.get(last_op, str(last_op)), "last_lane": last_lane, "last_rc": last_rc,
             "top": top, "stale_events": stale, "heals": heals, "mbuf_free_min": mbuf_min,
             "mbuf_alloc_fail": mbuf_fail, "connections": conns, "lane_resets": resets,
-            "lane_fail": list(payload[29:29 + DIAG_LANES])}
+            "lane_fail": list(payload[29:29 + DIAG_LANES]),
+            "breaker_resets": payload[45] if len(payload) > 45 else 0,
+            "breaker_suspended": payload[46] if len(payload) > 46 else 0}
 
 
 def format_diag(diag):
@@ -129,7 +131,8 @@ def format_diag(diag):
     lines = ["last failure      %s rc=%d lane=%d" % (diag["last_op"], diag["last_rc"], diag["last_lane"])]
     for op, rc, count in diag["top"]:
         lines.append("  frequent        %-16s rc=%-6d x%d" % (op, rc, count))
-    for key in ("stale_events", "heals", "mbuf_free_min", "mbuf_alloc_fail", "connections", "lane_resets"):
+    for key in ("stale_events", "heals", "mbuf_free_min", "mbuf_alloc_fail", "connections", "lane_resets", "breaker_resets",
+                "breaker_suspended"):
         lines.append("%-17s %d" % (key, diag[key]))
     lines.append("lane_fail         %s" % " ".join(str(v) for v in diag["lane_fail"]))
     return "\n".join(lines)
@@ -895,7 +898,7 @@ class StressRunner:
             self.log.writerow([round(now - self.t0, 1), len(self.kinds), stats["ble_errors"], stats.get("shaper_slots", 0),
                                stats.get("shaper_completes", 0), stats.get("shaper_slot_timeouts", 0), diag["last_op"],
                                diag["last_rc"], diag["last_lane"], diag["mbuf_free_min"], diag["stale_events"],
-                               diag["heals"], diag["lane_resets"], " ".join(str(v) for v in diag["lane_fail"])])
+                               diag["heals"], diag["lane_resets"], diag["breaker_resets"], " ".join(str(v) for v in diag["lane_fail"])])
         if self.failure is None:
             if stats["ble_errors"] > 0:
                 self.failure = "ble_errors = %d at %.0f s, last failing call %s rc=%d lane=%d (frequent: %s)" % (
@@ -903,8 +906,9 @@ class StressRunner:
                     ", ".join("%s rc=%d x%d" % t for t in diag["top"]))
             elif stats.get("shaper_slot_timeouts", 0) > 0:
                 self.failure = "shaper_slot_timeouts = %d at %.0f s" % (stats["shaper_slot_timeouts"], now - self.t0)
-            elif diag["lane_resets"] > 0:
-                self.failure = "lane circuit breaker fired (lane_resets = %d) at %.0f s" % (diag["lane_resets"], now - self.t0)
+            elif diag["lane_resets"] > 0 or diag["breaker_resets"] > 0 or diag["breaker_suspended"]:
+                self.failure = "lane circuit breaker fired (lane_resets %d, consecutive breaker resets %d, suspended %d) at %.0f s" % (
+                    diag["lane_resets"], diag["breaker_resets"], diag["breaker_suspended"], now - self.t0)
             elif self.mbuf_min < STRESS_MBUF_MIN:
                 self.failure = "mbuf pool low-water mark %d at %.0f s" % (self.mbuf_min, now - self.t0)
 
@@ -993,7 +997,7 @@ def cmd_stress(args):
 
 
 STRESS_CSV_HEADER = ["time_s", "sets", "ble_errors", "shaper_slots", "shaper_completes", "slot_timeouts", "last_op",
-                     "last_rc", "last_lane", "mbuf_free_min", "stale_events", "heals", "lane_resets", "lane_fail"]
+                     "last_rc", "last_lane", "mbuf_free_min", "stale_events", "heals", "lane_resets", "breaker_resets", "lane_fail"]
 
 
 def cmd_fuzz(args):

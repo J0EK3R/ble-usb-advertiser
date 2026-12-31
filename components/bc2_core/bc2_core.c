@@ -106,6 +106,17 @@ static void settle_shaper(bc2_core_t *core, uint32_t now_ms)
     while (bc2_shaper_take_reset(&core->shaper)) {
         core->io.hard_reset(core->io.ctx);
     }
+    while (bc2_shaper_take_breaker_reset(&core->shaper)) {
+        const uint8_t done = core->io.breaker_resets != NULL ? core->io.breaker_resets(core->io.ctx) : 0u;
+        if (done >= BC2_BREAKER_MAX_RESETS) {
+            core->breaker_suspended = true;       /* reset loop guard: stay up, the lane stays backed off */
+            continue;
+        }
+        if (core->io.breaker_note != NULL) {
+            core->io.breaker_note(core->io.ctx);
+        }
+        core->io.hard_reset(core->io.ctx);
+    }
     core->tuning.shaper_state = bc2_shaper_shaped(&core->shaper) ? 1u : 0u;
     int dropped;
     while ((dropped = bc2_shaper_take_dropped(&core->shaper)) >= 0) {
@@ -414,6 +425,8 @@ static void handle_get_diag(bc2_core_t *core, const bc2_frame_t *fr)
         core->ble.get_diag(core->ble.ctx, &diag);
     }
     bc2_shaper_fill_diag(&core->shaper, &diag);
+    diag.breaker_resets = core->io.breaker_resets != NULL ? core->io.breaker_resets(core->io.ctx) : 0u;
+    diag.breaker_suspended = core->breaker_suspended ? 1u : 0u;
     bc2_frame_t frame;
     bc2_encode_diag(&frame, fr->seq, &diag);
     send_frame(core, &frame);

@@ -82,7 +82,9 @@ static void lane_start_failed(bc2_shaper_t *s, uint8_t lane, uint32_t now_ms)
     l->retry_wait = true;
     if (++l->fail_streak >= BC2_SHAPER_LANE_FAIL_LIMIT) {
         l->fail_streak = 0;
-        s->resets++;                              /* consumed by the core: hard reset, host reconnects */
+        if (s->breaker_resets < 255u) {
+            s->breaker_resets++;                  /* consumed by the core: hard reset (unless suspended) */
+        }
         if (s->lane_resets < 0xFFFFu) {
             s->lane_resets++;
         }
@@ -574,6 +576,15 @@ int bc2_shaper_take_dropped(bc2_shaper_t *s)
         }
     }
     return -1;
+}
+
+bool bc2_shaper_take_breaker_reset(bc2_shaper_t *s)
+{
+    if (s->breaker_resets == 0) {
+        return false;
+    }
+    s->breaker_resets--;
+    return true;
 }
 
 bool bc2_shaper_take_reset(bc2_shaper_t *s)

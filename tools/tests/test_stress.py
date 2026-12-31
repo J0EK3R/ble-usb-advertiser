@@ -57,7 +57,7 @@ class FakeDevice:
             values = [0, 0, 0, 0, 0, errors, 0, 0, 0, 0, 10, 9, 0, 0, 0]
             return bc2adv.Frame(bc2adv.MSG_STATS_RSP, 1, struct.pack("<15I", *values)), 0.0
         if type_ == bc2adv.MSG_GET_DIAG:
-            payload = bytearray(bc2adv.DIAG_RSP_LEN)
+            payload = bytearray(47)
             payload[0:4] = struct.pack("<BBH", 5 if self.fail_after is not None else 0, 2, 0x203)   # last failure
             payload[4:9] = struct.pack("<BHH", 5, 0x203, 3) if self.fail_after is not None else bytes(5)
             payload[23] = self.mbuf_min

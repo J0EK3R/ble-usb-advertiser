@@ -100,6 +100,7 @@ typedef struct {
     uint16_t dropped_mask;         /**< virtual sets dropped after repeated failures, not yet reported */
     uint8_t resets;                /**< chip resets requested (a stop failed twice), consumed by the core */
     uint8_t lane_fail[BC2_SHAPER_MAX_LANES];   /**< diagnostics: failed starts per lane (saturating at 255) */
+    uint8_t breaker_resets;        /**< circuit breaker reset requests, consumed by the core (which may suspend them) */
     uint16_t lane_resets;          /**< diagnostics: chip resets requested by the lane circuit breaker */
 } bc2_shaper_t;
 
@@ -141,6 +142,9 @@ int bc2_shaper_take_dropped(bc2_shaper_t *s);
 
 /** Fetch one requested chip reset (a stop failed twice); true if one was pending. */
 bool bc2_shaper_take_reset(bc2_shaper_t *s);
+
+/** Fetch one chip reset requested by the lane circuit breaker; the core may refuse it (reset loop guard). */
+bool bc2_shaper_take_breaker_reset(bc2_shaper_t *s);
 
 /** Run the scheduler: completions, deadlines, finished stops, mode switch, lane assignment. Idempotent. */
 void bc2_shaper_service(bc2_shaper_t *s, const bc2_tuning_t *t, uint32_t now_ms);

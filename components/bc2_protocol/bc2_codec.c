@@ -281,6 +281,8 @@ void bc2_encode_diag(bc2_frame_t *out, uint8_t seq, const bc2_diag_t *d)
     p[o + 7u] = d->connections;
     put_u16(&p[o + 8u], d->lane_resets);
     memcpy(&p[o + 10u], d->lane_fail, BC2_DIAG_LANES);
+    p[o + 10u + BC2_DIAG_LANES] = d->breaker_resets;
+    p[o + 11u + BC2_DIAG_LANES] = d->breaker_suspended;
     out->len = BC2_DIAG_RSP_LEN;
 }
 

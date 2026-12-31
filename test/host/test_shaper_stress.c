@@ -77,7 +77,7 @@ static void rig_pump(void)
         bc2_shaper_on_failure(&g_rig.sh, lane, reason);
     }
     bc2_shaper_service(&g_rig.sh, &g_rig.tuning, g_rig.now);
-    while (bc2_shaper_take_reset(&g_rig.sh)) {
+    while (bc2_shaper_take_reset(&g_rig.sh) || bc2_shaper_take_breaker_reset(&g_rig.sh)) {
         g_rig.chip_resets_honoured++;
         nstub_chip_reset();                  /* the chip reboots: adapter and shaper start from scratch */
         bc2_ble_host_test_reset();

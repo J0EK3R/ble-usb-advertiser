@@ -87,6 +87,8 @@ typedef struct {
     uint32_t now_us;                /**< value returned by now_us() */
     uint32_t us_per_call;           /**< now_us() advances by this amount per call */
     int hard_resets;
+    uint8_t breaker_count;          /**< consecutive circuit breaker resets the fake "RTC memory" holds */
+    bool breaker_ops;               /**< offer breaker_resets / breaker_note (set before fake_init*()) */
     bool refuse_droppable;          /**< write_droppable() refuses (TX queue pressure) */
     /* GATT adapter fake */
     bool gatt_attached;             /**< false = core built without GATT */

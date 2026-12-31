@@ -14,13 +14,14 @@ GV_DIAG_PAYLOAD = bytes([
     7, 0x04, 0x00, 0x02, 0x00,
     0, 0, 0, 0, 0,
     5, 0, 6, 0, 17, 1, 0, 2, 9, 0,
-    11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255])
+    11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255,
+    2, 1])
 
 
 class DiagTests(unittest.TestCase):
     def test_message_types(self):
         self.assertEqual((0x23, 0xA3), (bc2adv.MSG_GET_DIAG, bc2adv.MSG_DIAG_RSP))
-        self.assertEqual(45, len(GV_DIAG_PAYLOAD))
+        self.assertEqual(47, len(GV_DIAG_PAYLOAD))
 
     def test_parse_golden_vector(self):
         d = bc2adv.parse_diag(GV_DIAG_PAYLOAD)
@@ -30,6 +31,11 @@ class DiagTests(unittest.TestCase):
                                                d["mbuf_alloc_fail"], d["connections"], d["lane_resets"]))
         self.assertEqual(16, len(d["lane_fail"]))
         self.assertEqual((11, 255), (d["lane_fail"][0], d["lane_fail"][15]))
+        self.assertEqual((2, 1), (d["breaker_resets"], d["breaker_suspended"]))
+
+    def test_45_byte_payload_of_an_older_build_is_accepted(self):
+        d = bc2adv.parse_diag(GV_DIAG_PAYLOAD[:45])
+        self.assertEqual((0, 0), (d["breaker_resets"], d["breaker_suspended"]))
 
     def test_too_short(self):
         with self.assertRaises(ValueError):

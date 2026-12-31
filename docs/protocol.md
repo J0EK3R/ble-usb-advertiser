@@ -760,6 +760,11 @@ exceed it. A host that wants more devices checks `proto_minor >= 3` and `shaper_
   starts in a row on one lane request a chip reset, exactly like a stop that failed twice: the host sees the port
   disappear and reconnects. This guarantees that an endless error state of the controller or host stack cannot persist.
   Host initiated starts (direct mode) are not part of it: they are answered with `BLE_ERROR`.
+  **Reset loop guard**: the number of consecutive breaker resets is kept in RTC memory (survives the software reset,
+  cleared by a power-on and after 10 minutes of stable uptime). After 3 consecutive breaker resets the breaker does not
+  reset the chip any more: the stick stays up, the failing lane stays backed off, failing sets are dropped as usual
+  (`EVT_SET_STOPPED`), and GET_DIAG shows `breaker_suspended` = 1 and `breaker_resets` = 3 (section 27). HELLO_RSP
+  is unchanged (protocol 1.3 compatibility); the other safety resets (a stop that failed twice) are not limited.
 - A set that is waiting for a slot is not on air; a connect request on a connectable slot ends the slot like it ends a
   direct set (the stick never accepts connections).
 
@@ -825,7 +830,7 @@ code. STATS_RSP is already at the 60 byte frame maximum, so the diagnostics have
 version stays 1.3. A firmware older than 0.4.1 answers `ACK(GET_DIAG, UNKNOWN_CMD)`, a 0.4.1 firmware answers before
 `HELLO` with `NO_SESSION` like every request. The counters run from power-up (HELLO and `GET_STATS reset` do not clear them).
 
-**GET_DIAG (0x23)**: empty payload (`BAD_LENGTH` otherwise). **DIAG_RSP (0xA3)**, 45 bytes, little endian:
+**GET_DIAG (0x23)**: empty payload (`BAD_LENGTH` otherwise). **DIAG_RSP (0xA3)**, 47 bytes (a host reads at least the first 45; an earlier 0.4.1 build sent 45), little endian:
 
 | Offset | Size | Field | Meaning |
 |--------|------|-------|---------|
@@ -840,6 +845,8 @@ version stays 1.3. A firmware older than 0.4.1 answers `ACK(GET_DIAG, UNKNOWN_CM
 | 26 | 1 | connections | open links of connectable sets right now |
 | 27 | 2 | lane_resets | chip resets requested by the lane circuit breaker (section 24; it is 0 after every reboot) |
 | 29 | 16 | lane_fail[16] | failed scheduler / direct starts per lane, saturating at 255 |
+| 45 | 1 | breaker_resets | consecutive chip resets of the circuit breaker, kept in RTC memory across the reset (0 after power-on and after 10 min stable uptime) |
+| 46 | 1 | breaker_suspended | 1 = the breaker wanted to reset again but the reset loop guard refused (until the next reboot) |
 
 Operations: 1 configure, 2 set_addr, 3 set_data (start), 4 rsp_set_data, 5 start, 6 stop, 7 remove,
 8 update_set_data (in-place update), 9 update_fallback (stop / set_data / start of a direct set), 10 restart (after
@@ -847,8 +854,8 @@ an ended connectable advertisement or a stale completion).
 
 Golden vector (`test_encode_diag` in `test/host/test_codec.c`, `tools/tests/test_diag_framing.py`): last failure `start` on
 lane 3 with rc 0x0203, top = (start, 0x0203, 300x) and (remove, 4, 2x), 5 stale events, 6 heals, mbuf low-water 17,
-1 mbuf failure, 2 connections, 9 lane resets, lane_fail[0] = 11, lane_fail[15] = 255 gives the payload
+1 mbuf failure, 2 connections, 9 lane resets, lane_fail[0] = 11, lane_fail[15] = 255, 2 breaker resets, suspended gives the payload
 
-`05 03 03 02 05 03 02 2C 01 07 04 00 02 00 00 00 00 00 00 05 00 06 00 11 01 00 02 09 00 0B 00 00 00 00 00 00 00 00 00 00 00 00 00 00 FF`
+`05 03 03 02 05 03 02 2C 01 07 04 00 02 00 00 00 00 00 00 05 00 06 00 11 01 00 02 09 00 0B 00 00 00 00 00 00 00 00 00 00 00 00 00 00 FF 02 01`
 
 `tools/bc2adv.py diag` prints it.
