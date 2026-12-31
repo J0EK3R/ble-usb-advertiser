@@ -24,7 +24,7 @@ extern "C" {
 #define BC2_PROTO_MINOR 3      /**< Additive protocol changes bump this (1.1 = GATT central, docs/protocol.md 13+; 1.2 = statistics and tuning, section 20; 1.3 = virtual sets / shaper, sections 23-26). */
 #define BC2_FW_MAJOR 0         /**< Firmware version reported in HELLO_RSP. */
 #define BC2_FW_MINOR 4
-#define BC2_FW_PATCH 0
+#define BC2_FW_PATCH 1
 
 /* ------------------------------------------------------------------------- */
 /* Framing constants                                                          */
