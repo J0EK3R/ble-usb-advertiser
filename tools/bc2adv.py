@@ -12,6 +12,7 @@ small command line on top of it:
     stats, tuning   protocol 1.2/1.3: firmware counters and volatile tuning values
     diag    firmware 0.4.1: BLE adapter failure diagnostics (GET_DIAG)
     shaper  protocol 1.3: start N virtual sets, update some, print the shaper counters
+    stress  firmware 0.4.1: soak test (start / update / stop / reconnect cycles), fails at the first ble_error
     fuzz    send garbage / truncated / corrupted frames between valid ones
     scan, connect, discover, read, write, write-cmd, notify, disconnect, gatt-status, failsafe,
     gatt-bench, gatt-shell, connspike   GATT central tests (protocol 1.1, docs/protocol.md 13+)
@@ -20,7 +21,9 @@ The framing part (crc16, Frame, encode, Decoder) does not need pyserial so it ca
 without hardware (tools/tests/test_framing.py).
 """
 import argparse
+import csv
 import queue
+import random
 import struct
 import sys
 import threading
@@ -814,6 +817,185 @@ def cmd_shaper(args):
         link.close()
 
 
+# Kinds of sets the stress test starts (add_flags, pdu): MouldKing / SCM8 / CaDA revision 1 and 2 style telegrams.
+# Different kinds cannot share a NimBLE instance configuration, which is what makes lane re-use fail in a buggy firmware.
+STRESS_KINDS = [(True, "ind"), (False, "ind"), (True, "nonconn"), (True, "scan")]
+STRESS_COUNTS = [6, 8, 8, 10, 12, 12, 14, 16, 16, 16]     # biased to 8 / 12 / 16 virtual sets
+STRESS_SAMPLE_S = 5.0                                     # statistics + diagnostics every 5 s
+STRESS_UPDATE_HZ = 30.0                                   # SET_UPDATE bursts (the rate of the task 240 bench)
+STRESS_MBUF_MIN = 4                                       # pass criterion: lowest free mbuf count
+
+
+class StressRunner:
+    """Soak test of the shaper: random start / update / stop / stop_all / reconnect / idle phases.
+
+    Fails at the first increase of `ble_errors` (and names the failing call from GET_DIAG), on a slot timeout,
+    a chip reset requested by the lane circuit breaker or a low mbuf pool. Writes one CSV row per sample.
+    Time and sleeping are injected so the logic is unit tested without hardware (tools/tests/test_stress.py).
+    """
+
+    def __init__(self, link, caps, seed=1, min_sets=6, max_sets=16, log=None, clock=time.monotonic, sleep=time.sleep):
+        self.link, self.caps = link, caps
+        self.rng = random.Random(seed)
+        self.min_sets = max(1, min_sets)
+        self.max_sets = min(max_sets, caps.get("max_virtual_sets", caps["max_sets"]))
+        self.log = log                   # csv writer or None
+        self.clock, self.sleep = clock, sleep
+        self.kinds = {}                  # running set id -> (add_flags, pdu)
+        self.counter = 0                 # update counter (payload)
+        self.failure = None              # text of the first failure
+        self.t0 = 0.0
+        self.last_ping = 0.0
+        self.next_sample = 0.0
+        self.samples = 0
+        self.mbuf_min = 255
+        self.cycles = 0
+
+    # ---- helpers -------------------------------------------------------------------------------------------
+    def pick_count(self):
+        """Number of sets of the next cycle: mostly min..max (biased), sometimes 1..5 to force direct <-> shaped."""
+        if self.rng.random() < 0.15:
+            return self.rng.randint(1, 5)
+        count = self.rng.choice(STRESS_COUNTS)
+        return max(self.min_sets, min(self.max_sets, count))
+
+    def start_sets(self, count):
+        """Make exactly the sets 0..count-1 run: stop the higher ids, start the missing ones with random kinds."""
+        for sid in sorted(self.kinds):
+            if sid >= count:
+                self.link.command(MSG_SET_STOP, bytes([sid]))
+                del self.kinds[sid]
+        for sid in range(count):
+            if sid in self.kinds:
+                continue
+            add_flags, pdu = self.rng.choice(STRESS_KINDS)
+            self.kinds[sid] = (add_flags, pdu)
+            self.link.command(MSG_SET_START, set_start_payload(sid, 0xFFF0, bytes([sid] * 8), add_flags=add_flags, pdu=pdu))
+
+    def stop_some(self):
+        """Stop a random subset (up to half) of the running sets."""
+        victims = self.rng.sample(sorted(self.kinds), self.rng.randint(1, max(1, len(self.kinds) // 2)))
+        for sid in victims:
+            self.link.command(MSG_SET_STOP, bytes([sid]))
+            del self.kinds[sid]
+
+    def stop_all(self):
+        self.link.command(MSG_STOP_ALL)
+        self.kinds.clear()
+
+    def sample(self, now):
+        """Read statistics and diagnostics, append a CSV row, remember the first failure."""
+        frame, _ = self.link.request(MSG_GET_STATS, stats_payload())
+        stats = parse_stats(frame.payload)
+        diag = read_diag(self.link)
+        if diag["mbuf_free_min"] != 255:
+            self.mbuf_min = min(self.mbuf_min, diag["mbuf_free_min"])
+        self.samples += 1
+        if self.log is not None:
+            self.log.writerow([round(now - self.t0, 1), len(self.kinds), stats["ble_errors"], stats.get("shaper_slots", 0),
+                               stats.get("shaper_completes", 0), stats.get("shaper_slot_timeouts", 0), diag["last_op"],
+                               diag["last_rc"], diag["last_lane"], diag["mbuf_free_min"], diag["stale_events"],
+                               diag["heals"], diag["lane_resets"], " ".join(str(v) for v in diag["lane_fail"])])
+        if self.failure is None:
+            if stats["ble_errors"] > 0:
+                self.failure = "ble_errors = %d at %.0f s, last failing call %s rc=%d lane=%d (frequent: %s)" % (
+                    stats["ble_errors"], now - self.t0, diag["last_op"], diag["last_rc"], diag["last_lane"],
+                    ", ".join("%s rc=%d x%d" % t for t in diag["top"]))
+            elif stats.get("shaper_slot_timeouts", 0) > 0:
+                self.failure = "shaper_slot_timeouts = %d at %.0f s" % (stats["shaper_slot_timeouts"], now - self.t0)
+            elif diag["lane_resets"] > 0:
+                self.failure = "lane circuit breaker fired (lane_resets = %d) at %.0f s" % (diag["lane_resets"], now - self.t0)
+            elif self.mbuf_min < STRESS_MBUF_MIN:
+                self.failure = "mbuf pool low-water mark %d at %.0f s" % (self.mbuf_min, now - self.t0)
+
+    def hold(self, seconds, updates=True):
+        """Keep the session alive for `seconds`: SET_UPDATE bursts, PINGs, samples. Stops early on a failure."""
+        end = self.clock() + seconds
+        period = 1.0 / STRESS_UPDATE_HZ
+        while self.failure is None and self.clock() < end:
+            now = self.clock()
+            if updates and self.kinds:
+                sid = self.rng.choice(sorted(self.kinds))
+                self.counter += 1
+                self.link.command(MSG_SET_UPDATE, set_update_payload(sid, 0xFFF0, bytes([sid, self.counter & 0xFF] * 4)))
+            elif now - self.last_ping >= 0.25:
+                self.link.request(MSG_PING)
+                self.last_ping = now
+            if now >= self.next_sample:
+                self.sample(now)
+                self.next_sample = now + STRESS_SAMPLE_S
+            self.sleep(max(0.0, period - (self.clock() - now)))
+
+    # ---- main loop -----------------------------------------------------------------------------------------
+    def run(self, seconds):
+        """Run for `seconds`; returns True if no failure was seen."""
+        self.link.request(MSG_GET_STATS, stats_payload(True))
+        self.t0 = self.last_ping = self.clock()
+        self.next_sample = self.t0 + STRESS_SAMPLE_S
+        next_stop_all = self.t0 + 60.0
+        try:
+            while self.failure is None and self.clock() - self.t0 < seconds:
+                self.cycles += 1
+                roll = self.rng.random()
+                if roll < 0.10:                                   # idle pause: everything off, only keep-alive
+                    self.stop_all()
+                    self.hold(5.0, updates=False)
+                    continue
+                self.start_sets(self.pick_count())
+                if roll < 0.30:                                   # abrupt reconnect: stop all, start again at once
+                    self.stop_all()
+                    self.start_sets(self.pick_count())
+                self.hold(self.rng.uniform(3.0, 15.0))
+                if self.rng.random() < 0.4 and self.kinds:
+                    self.stop_some()
+                    self.hold(2.0)
+                if self.clock() >= next_stop_all:
+                    next_stop_all = self.clock() + 60.0
+                    self.stop_all()
+                    self.hold(1.0, updates=False)
+        except DeviceError as exc:
+            self.failure = self.failure or "device error: %s" % exc
+        finally:
+            try:
+                self.link.command(MSG_STOP_ALL)
+            except DeviceError:
+                pass
+        if self.failure is None:
+            self.sample(self.clock())                             # final reading after the last phase
+        return self.failure is None
+
+    def summary(self):
+        """One line for the console."""
+        elapsed = self.clock() - self.t0
+        return "%s after %.0f s, %d cycles, %d samples, mbuf low-water %s%s" % (
+            "FAIL" if self.failure else "PASS", elapsed, self.cycles, self.samples,
+            self.mbuf_min if self.mbuf_min != 255 else "n/a", ": " + self.failure if self.failure else "")
+
+
+def cmd_stress(args):
+    """Soak test for firmware 0.4.1: exit code 0 only if `ble_errors` stayed 0 for the whole run."""
+    link, caps = open_link(args)
+    if not caps.get("shaper_flags", 0) & 1:
+        link.close()
+        raise DeviceError("firmware without virtual sets (protocol 1.3) cannot run the stress test")
+    log_path = args.log or "stress-seed%d.csv" % args.seed
+    try:
+        with open(log_path, "w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(STRESS_CSV_HEADER)
+            runner = StressRunner(link, caps, args.seed, args.min_sets, args.max_sets, writer)
+            ok = runner.run(args.minutes * 60.0)
+            print(runner.summary())
+            print("log: %s" % log_path)
+    finally:
+        link.close()
+    return 0 if ok else 1
+
+
+STRESS_CSV_HEADER = ["time_s", "sets", "ble_errors", "shaper_slots", "shaper_completes", "slot_timeouts", "last_op",
+                     "last_rc", "last_lane", "mbuf_free_min", "stale_events", "heals", "lane_resets", "lane_fail"]
+
+
 def cmd_fuzz(args):
     """Interleave garbage, truncated and corrupted frames with valid PINGs; PINGs must still work."""
     link, caps = open_link(args)
@@ -1358,6 +1540,13 @@ def build_parser():
                         help="SHAPER_MODE tuning: 0 off, 1 automatic, 2 always shaped (bench)")
     shaper.add_argument("--seconds", type=float, default=10.0)
     shaper.set_defaults(func=cmd_shaper)
+    stress = sub.add_parser("stress", help="firmware 0.4.1: soak test of the shaper, fails at the first ble_error")
+    stress.add_argument("--minutes", type=float, default=30.0)
+    stress.add_argument("--min-sets", type=int, default=6)
+    stress.add_argument("--max-sets", type=int, default=16)
+    stress.add_argument("--seed", type=int, default=1)
+    stress.add_argument("--log", default=None, help="CSV file (default stress-seed<N>.csv)")
+    stress.set_defaults(func=cmd_stress)
     sub.add_parser("shell").set_defaults(func=cmd_shell)
     bench = sub.add_parser("bench")
     bench.add_argument("--set", type=int, default=0)
