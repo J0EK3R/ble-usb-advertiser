@@ -48,8 +48,12 @@ extern "C" {
 /**
  * Consecutive failed scheduler starts on ALL lanes together (no start worked in between) after which the chip is reset.
  * Covers a fault that hits every lane at once (a controller that stays degraded when the adapter's soft reset is refused
- * by its rate guard, a host that never syncs again): the per-lane counter could not reach its limit there, because the
- * sets are dropped after BC2_SHAPER_FAIL_LIMIT failures first.
+ * by its rate guard): the per-lane counter could not reach its limit there, because the sets are dropped after
+ * BC2_SHAPER_FAIL_LIMIT failures first.
+ * Scope: this needs enough failing starts in a row. With at most 5 sets in direct mode a host that never syncs again
+ * produces at most 5 failures (every set is dropped after its first failed start and later SET_STARTs fail without being
+ * counted), so neither this limit (12) nor the per-lane limit (8) is reached there. The stick then stays up, unsynced,
+ * and answers every start with BLE_ERROR/0xFFFF; only the stop of a still bound lane requests a chip reset. Not covered.
  */
 #define BC2_SHAPER_GLOBAL_FAIL_LIMIT 12u
 

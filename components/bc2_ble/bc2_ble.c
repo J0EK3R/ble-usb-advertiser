@@ -730,7 +730,11 @@ static bc2_status_t op_update(void *ctx, uint8_t id, uint16_t mfr_id, const uint
     }
     if (rc != 0) {
         fallback_used = true;
-        /* Fallback: some controllers refuse changes while enabled -> stop, set data, start. */
+        /* Fallback: some controllers refuse changes while enabled -> stop, set data, start. Note: the "No fallback"
+         * check above covers only the FIRST set_data_retry. If this fallback's own set_data_retry resets the
+         * controller, report_failure() below overwrites the pending BC2_FAILURE_CTRL_RESET with a plain BLE_ERROR:
+         * the direct set is then dropped with EVT_SET_STOPPED and the update is NACKed (the safe direction: the host
+         * is told and nothing stays on air), instead of the set being restarted silently. */
         s_fallback_updates++;
         rc = note_rc(BC2_DIAG_OP_STOP, id, ble_gap_ext_adv_stop(id));
         if (rc == 0 || rc == BLE_HS_EALREADY) {
@@ -783,7 +787,10 @@ static bool op_stop(void *ctx, uint8_t id)
     if (lost || in_window) {
         /* A controller reset ended all advertising (or is ending it right now): there is nothing to stop and every
          * NimBLE call would fail. Trust that only inside the reset window or after the sync; if the HCI reset never
-         * finished nobody knows what the controller does, so report "may still advertise" (the shaper then resets the chip). */
+         * finished nobody knows what the controller does, so report "may still advertise" (the shaper then resets the chip).
+         * Known limit: a stop inside the window is ACKed as silent at once, without proof. If the HCI reset hangs, the
+         * radio may stay on for up to CTRL_SYNC_LIMIT_US (1 s) although the host was told "stopped"; only after that
+         * limit does this return false. Accepted: the instance is gone or about to be, and the hang is not seen in practice. */
         ok = s_synced || in_window;
     } else {
         int rc = note_rc(BC2_DIAG_OP_STOP, id, ble_gap_ext_adv_stop(id));

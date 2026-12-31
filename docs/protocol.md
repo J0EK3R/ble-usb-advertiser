@@ -884,10 +884,14 @@ any controller reset, and until the host has synced again (normally a few ms) th
   (rc 0xFFFF, visible as the last failure of GET_DIAG), count as `ble_errors` and in the lane breaker, sets are dropped after
   three failures like for any other error, and a stop of a lane then reports "may still advertise", which makes the core reset the
   chip. Independently, 12 failed scheduler starts in a row on all lanes together (no start worked in between) request a chip
-  reset through the circuit breaker (same reset loop guard as before), so the fault cannot persist.
+  reset through the circuit breaker (same reset loop guard as before), so the fault cannot persist in shaped mode (6 or more
+  sets). In direct mode (up to 5 sets) this does not help for a host that never syncs again: every set is dropped after its first
+  failed start, so at most 5 failures are counted, later SET_STARTs fail without being counted, and the stick stays up and
+  unsynced, answering every start with `BLE_ERROR` / 0xFFFF. Only the stop of a still running set then resets the chip.
 - *Stops win.* SET_STOP, STOP_ALL, HELLO, the keep-alive timeout and the button work inside the window like outside: the stop
   needs no NimBLE call (the HCI reset ends all advertising), the set is removed from the shaper, and nothing is started
-  before the sync. A set that was waiting for the sync is simply forgotten. In shaped mode a SET_STOP still flushes the last
+  before the sync. A stop inside the window is trusted without proof for up to the 1 s limit: if the HCI reset hangs, the radio
+  may stay on for that second although the stop was ACKed; after the limit a stop reports "may still advertise" and the chip is reset. A set that was waiting for the sync is simply forgotten. In shaped mode a SET_STOP still flushes the last
   data of the set with the normal rules (`STOP_FLUSH_MAX_MS`), STOP_ALL, HELLO, keep-alive and button drop pending stops.
 - *Direct mode (up to 5 sets): the firmware restarts the sets itself* (0.4.2 sent `EVT_SET_STOPPED(1)` for each of them, and
   a host restarted a set only once and otherwise with the next changed value). The parameters and the newest data of the set
@@ -897,7 +901,10 @@ any controller reset, and until the host has synced again (normally a few ms) th
 - *Rate guard.* An automatic controller reset is refused when the previous one started less than **10 s** ago (the bench
   needed 6 - 9 in 30 minutes, one per 3 - 5 minutes). A refused reset changes nothing: the failing calls keep failing as ordinary
   errors (`ble_errors`), and the 12-failure rule above asks for a chip reset after about a second (at most 3 in a row, then
-  `breaker_suspended`, section 24). So a shortage that a controller reset does not cure can neither loop nor hide. The bench
+  `breaker_suspended`, section 24). So a shortage that a controller reset does not cure can neither loop nor hide. What a user
+  sees while the guard refuses a reset: only ordinary errors (ACK `BLE_ERROR` with rc 519, `EVT_SET_STOPPED`, `ble_errors` rising,
+  the LED error pattern, in shaped mode the 100 ms lane back-off) until the guard expires or the breaker resets the chip. GET_DIAG
+  has no counter for "reset refused by the guard" (a possible later addition). The bench
   hook below is not rate limited.
 
 Operations: 1 configure, 2 set_addr, 3 set_data (start), 4 rsp_set_data, 5 start, 6 stop, 7 remove,

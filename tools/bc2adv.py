@@ -680,23 +680,68 @@ def cmd_tuning(args):
         link.close()
 
 
+def ctrl_reset_snapshot(link):
+    """Read ctrl_resets (GET_DIAG), ble_errors (GET_STATS) and the shaper state (tuning key 8) as one dict."""
+    state = parse_tuning(link.command(MSG_GET_TUNING, tuning_payload("shaper_state"))[0])[1]
+    return {"ctrl_resets": read_diag(link)["ctrl_resets"], "ble_errors": shaper_counters(link)["ble_errors"],
+            "shaper_state": state}
+
+
+def drain_set_stopped(link, found):
+    """Move every queued EVT_SET_STOPPED of the link into `found` as (set_id, reason); other events are dropped."""
+    while True:
+        try:
+            frame = link.events.get_nowait()
+        except queue.Empty:
+            return
+        if frame.type == MSG_EVT_SET_STOPPED:
+            found.append((frame.payload[0], frame.payload[1]))
+
+
 def cmd_ctrl_reset(args):
-    """Bench hook (firmware 0.4.3): reset the BLE controller on purpose, to see what real hubs do (docs/protocol.md section 25)."""
-    link, _ = open_link(args)
+    """Bench hook (firmware 0.4.3): reset the BLE controller on purpose, to see what real hubs do (docs/protocol.md section 25).
+
+    A keep-alive thread pings during the pauses (the session ends after the keep-alive time without a frame, the
+    next reset would fail with NO_SESSION). With --sets N the command starts N sets first and stops them at the end.
+    """
+    link, caps = open_link(args)
+    stop_event = threading.Event()
+    threading.Thread(target=keepalive_loop, args=(link, caps, stop_event), daemon=True).start()
+    stopped = []                                         # EVT_SET_STOPPED seen: (set_id, reason)
     try:
-        before = read_diag(link)["ctrl_resets"]
+        for i in range(args.sets):
+            link.command(MSG_SET_START, set_start_payload(i, 0xFFEE, bytes([0xEE, i] + [0] * 22), add_flags=False))
+        if args.sets:
+            print("%d sets started" % args.sets)
+        before = ctrl_reset_snapshot(link)
+        print("before: %s" % before)
         for i in range(args.count):
             if i:
                 time.sleep(args.interval)
             link.command(MSG_SET_TUNING, tuning_payload(BENCH_CTRL_RESET_KEY, 1))
             print("controller reset %d of %d requested" % (i + 1, args.count))
-        time.sleep(0.5)                                  # let the host sync again before reading the counter
-        print("ctrl_resets: %d -> %d" % (before, read_diag(link)["ctrl_resets"]))
+            drain_set_stopped(link, stopped)
+        time.sleep(0.5)                                  # let the host sync again before reading the counters
+        drain_set_stopped(link, stopped)
+        after = ctrl_reset_snapshot(link)
+        print("after:  %s" % after)
+        print("ctrl_resets: %d -> %d" % (before["ctrl_resets"], after["ctrl_resets"]))
+        print("ble_errors: %d -> %d" % (before["ble_errors"], after["ble_errors"]))
+        for set_id, reason in stopped:
+            print("EVT_SET_STOPPED set %d reason %d" % (set_id, reason))
+        print("%d EVT_SET_STOPPED events" % len(stopped))
     except DeviceError as exc:
         if exc.status == 3:
             raise DeviceError("firmware without the bench hook (needs 0.4.3): %s" % exc, exc.status, exc.extra)
         raise
     finally:
+        stop_event.set()
+        if args.sets:
+            try:
+                link.command(MSG_STOP_ALL)
+                print("stopped")
+            except DeviceError as exc:
+                print("stop failed: %s" % exc)
         link.close()
 
 
@@ -1649,6 +1694,7 @@ def build_parser():
                                              "(ends all advertising, GATT links and the scan; sets restart)")
     ctrl.add_argument("--count", type=int, default=1, help="number of resets")
     ctrl.add_argument("--interval", type=float, default=1.0, help="seconds between resets")
+    ctrl.add_argument("--sets", type=int, default=0, help="start N sets before the resets and stop them at the end")
     ctrl.set_defaults(func=cmd_ctrl_reset)
     shaper = sub.add_parser("shaper", help="protocol 1.3: start N virtual sets, update some, print the shaper counters")
     shaper.add_argument("--sets", type=int, default=8, help="number of sets to start (up to 16)")
