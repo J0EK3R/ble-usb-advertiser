@@ -95,6 +95,19 @@ static void io_hard_reset(void *ctx)
 
 static RTC_NOINIT_ATTR uint32_t s_breaker_magic;             /* survives software resets, undefined after power-on */
 static RTC_NOINIT_ATTR uint32_t s_breaker_count;             /* consecutive resets requested by the lane circuit breaker */
+static RTC_NOINIT_ATTR uint32_t s_boot_count;                /* boots since power-on (valid with the magic above) */
+static esp_reset_reason_t s_reset_reason;                    /* why the chip booted, read once at start-up */
+
+/** bc2_io_ops_t.platform_diag: reset reason, boot count and heap for GET_DIAG. */
+static void io_platform_diag(void *ctx, bc2_diag_t *out)
+{
+    (void)ctx;
+    out->reset_reason = (uint8_t)s_reset_reason;
+    out->boot_count = s_boot_count > 0xFFFFu ? 0xFFFFu : (uint16_t)s_boot_count;
+    const uint32_t free_kb = (uint32_t)esp_get_free_heap_size() / 1024u;
+    out->heap_free_kb = free_kb > 0xFFFFu ? 0xFFFFu : (uint16_t)free_kb;
+    out->heap_min = (uint32_t)esp_get_minimum_free_heap_size();
+}
 
 /** bc2_io_ops_t.breaker_resets. */
 static uint8_t io_breaker_resets(void *ctx)
@@ -120,10 +133,13 @@ static void breaker_window_expired(void *arg)
 /** Validate the RTC counter (cleared on power-on or garbage) and start the forgiving timer. */
 static void breaker_guard_init(void)
 {
-    if (esp_reset_reason() == ESP_RST_POWERON || s_breaker_magic != BREAKER_MAGIC) {
+    s_reset_reason = esp_reset_reason();
+    if (s_reset_reason == ESP_RST_POWERON || s_breaker_magic != BREAKER_MAGIC) {
         s_breaker_magic = BREAKER_MAGIC;
         s_breaker_count = 0;
+        s_boot_count = 0;
     }
+    s_boot_count++;
     static const esp_timer_create_args_t args = {.callback = breaker_window_expired, .name = "bc2_breaker"};
     esp_timer_handle_t timer;
     if (esp_timer_create(&args, &timer) == ESP_OK) {
@@ -248,7 +264,8 @@ void app_main(void)
 #endif
     const bc2_io_ops_t io = {.ctx = NULL, .write = io_write, .write_droppable = io_write_droppable,
                              .now_us = io_now_us, .hard_reset = io_hard_reset,
-                             .breaker_resets = io_breaker_resets, .breaker_note = io_breaker_note};
+                             .breaker_resets = io_breaker_resets, .breaker_note = io_breaker_note,
+                             .platform_diag = io_platform_diag};
     bc2_core_init(&s_core, bc2_ble_ops(), gatt_ops, &io);
     vTaskDelay(pdMS_TO_TICKS(200));                          /* make the boot flash visible */
 

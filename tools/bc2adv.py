@@ -46,7 +46,10 @@ MSG_ACK, MSG_HELLO_RSP, MSG_PONG, MSG_SET_STATUS_RSP = 0x80, 0x81, 0x82, 0x83
 MSG_GET_STATS, MSG_GET_TUNING, MSG_SET_TUNING, MSG_STATS_RSP = 0x20, 0x21, 0x22, 0xA2
 # Additive in firmware 0.4.1 (docs/protocol.md section 27): adapter diagnostics
 MSG_GET_DIAG, MSG_DIAG_RSP = 0x23, 0xA3
-DIAG_RSP_LEN, DIAG_LANES = 45, 16      # 45 bytes up to the lane counters; 0.4.1 adds 2 more (breaker guard)
+DIAG_RSP_LEN, DIAG_LANES = 45, 16      # 45 bytes up to the lane counters; 0.4.1 adds 2 more (breaker guard), 0.4.2 13 more
+DIAG_RSP_FULL_LEN = 60                 # firmware 0.4.2
+RESET_REASONS = {0: "unknown", 1: "power-on", 2: "external pin", 3: "software", 4: "panic", 5: "interrupt watchdog",
+                 6: "task watchdog", 7: "other watchdog", 8: "deep sleep", 9: "brownout", 10: "SDIO", 11: "USB", 12: "JTAG"}
 DIAG_OPS = {0: "none", 1: "configure", 2: "set_addr", 3: "set_data", 4: "rsp_set_data", 5: "start", 6: "stop",
             7: "remove", 8: "update_set_data", 9: "update_fallback", 10: "restart"}
 # Protocol 1.3: shaper / virtual sets (docs/protocol.md sections 23-26); key 8 is read only
@@ -123,7 +126,18 @@ def parse_diag(payload):
             "mbuf_alloc_fail": mbuf_fail, "connections": conns, "lane_resets": resets,
             "lane_fail": list(payload[29:29 + DIAG_LANES]),
             "breaker_resets": payload[45] if len(payload) > 45 else 0,
-            "breaker_suspended": payload[46] if len(payload) > 46 else 0}
+            "breaker_suspended": payload[46] if len(payload) > 46 else 0,
+            **parse_diag_platform(payload)}
+
+
+def parse_diag_platform(payload):
+    """The 0.4.2 tail of DIAG_RSP (bytes 47..59): reset reason, boot count, transient retries, controller resets, heap; zeros on older builds."""
+    if len(payload) < DIAG_RSP_FULL_LEN:
+        return {"reset_reason": 0, "boot_count": 0, "transient": 0, "ctrl_resets": 0, "heap_free_kb": 0,
+                "heap_min": 0}
+    reason, boots, transient, ctrl_resets, heap_free_kb, heap_min = struct.unpack_from("<BHHHHI", payload, 47)
+    return {"reset_reason": reason, "boot_count": boots, "transient": transient,
+            "ctrl_resets": ctrl_resets, "heap_free_kb": heap_free_kb, "heap_min": heap_min}
 
 
 def format_diag(diag):
@@ -132,8 +146,9 @@ def format_diag(diag):
     for op, rc, count in diag["top"]:
         lines.append("  frequent        %-16s rc=%-6d x%d" % (op, rc, count))
     for key in ("stale_events", "heals", "mbuf_free_min", "mbuf_alloc_fail", "connections", "lane_resets", "breaker_resets",
-                "breaker_suspended"):
+                "breaker_suspended", "transient", "ctrl_resets", "boot_count", "heap_free_kb", "heap_min"):
         lines.append("%-17s %d" % (key, diag[key]))
+    lines.append("%-17s %d (%s)" % ("reset_reason", diag["reset_reason"], RESET_REASONS.get(diag["reset_reason"], "?")))
     lines.append("lane_fail         %s" % " ".join(str(v) for v in diag["lane_fail"]))
     return "\n".join(lines)
 
@@ -837,8 +852,16 @@ class StressRunner:
     Time and sleeping are injected so the logic is unit tested without hardware (tools/tests/test_stress.py).
     """
 
-    def __init__(self, link, caps, seed=1, min_sets=6, max_sets=16, log=None, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, link, caps, seed=1, min_sets=6, max_sets=16, log=None, clock=time.monotonic, sleep=time.sleep,
+                 continue_on_error=False):
         self.link, self.caps = link, caps
+        self.continue_on_error = continue_on_error   # True: keep running after a problem, collect them all
+        self.problems = []               # every problem seen (continue mode: all, else just the first)
+        self.seen = {}                   # counter name -> value of the last sample
+        self.prev_uptime = self.prev_boot = None
+        self.mbuf_reported = False
+        self.last_status = 0             # status of the newest command that cmd() collected
+        self.last_sample = None          # (stats, diag) of the newest sample
         self.rng = random.Random(seed)
         self.min_sets = max(1, min_sets)
         self.max_sets = min(max_sets, caps.get("max_virtual_sets", caps["max_sets"]))
@@ -855,6 +878,21 @@ class StressRunner:
         self.cycles = 0
 
     # ---- helpers -------------------------------------------------------------------------------------------
+    def cmd(self, type_, payload=b""):
+        """Send a command. In continue mode a BLE_ERROR answer (status 0x11) is a collected problem, not the end of the run.
+        Returns True if the device accepted the command."""
+        self.last_status = 0
+        try:
+            self.link.command(type_, payload)
+            return True
+        except DeviceError as exc:
+            self.last_status = exc.status
+            if self.continue_on_error and exc.status in (7, 9, 10):     # SET_NOT_FOUND (set dropped by the stick), BLE_ERROR, NO_RESOURCES
+                self.problems.append("command 0x%02X answered %s rc=0x%s at %.0f s" % (
+                    type_, STATUS_NAMES[exc.status], bytes(exc.extra[:2][::-1]).hex(), self.clock() - self.t0))
+                return False
+            raise
+
     def pick_count(self):
         """Number of sets of the next cycle: mostly min..max (biased), sometimes 1..5 to force direct <-> shaped."""
         if self.rng.random() < 0.15:
@@ -866,20 +904,20 @@ class StressRunner:
         """Make exactly the sets 0..count-1 run: stop the higher ids, start the missing ones with random kinds."""
         for sid in sorted(self.kinds):
             if sid >= count:
-                self.link.command(MSG_SET_STOP, bytes([sid]))
+                self.cmd(MSG_SET_STOP, bytes([sid]))
                 del self.kinds[sid]
         for sid in range(count):
             if sid in self.kinds:
                 continue
             add_flags, pdu = self.rng.choice(STRESS_KINDS)
-            self.kinds[sid] = (add_flags, pdu)
-            self.link.command(MSG_SET_START, set_start_payload(sid, 0xFFF0, bytes([sid] * 8), add_flags=add_flags, pdu=pdu))
+            if self.cmd(MSG_SET_START, set_start_payload(sid, 0xFFF0, bytes([sid] * 8), add_flags=add_flags, pdu=pdu)):
+                self.kinds[sid] = (add_flags, pdu)
 
     def stop_some(self):
         """Stop a random subset (up to half) of the running sets."""
         victims = self.rng.sample(sorted(self.kinds), self.rng.randint(1, max(1, len(self.kinds) // 2)))
         for sid in victims:
-            self.link.command(MSG_SET_STOP, bytes([sid]))
+            self.cmd(MSG_SET_STOP, bytes([sid]))
             del self.kinds[sid]
 
     def stop_all(self):
@@ -889,6 +927,12 @@ class StressRunner:
     def sample(self, now):
         """Read statistics and diagnostics, append a CSV row, remember the first failure."""
         frame, _ = self.link.request(MSG_GET_STATS, stats_payload())
+        if frame.type != MSG_STATS_RSP:
+            # an ACK with an error (or anything else) instead of the statistics: a problem, not a crash of the tool
+            self.problems.append("GET_STATS answered 0x%02X %s at %.0f s" % (frame.type, frame.payload.hex(), now - self.t0))
+            if not self.continue_on_error:
+                self.failure = self.problems[-1]
+            return
         stats = parse_stats(frame.payload)
         diag = read_diag(self.link)
         if diag["mbuf_free_min"] != 255:
@@ -898,19 +942,43 @@ class StressRunner:
             self.log.writerow([round(now - self.t0, 1), len(self.kinds), stats["ble_errors"], stats.get("shaper_slots", 0),
                                stats.get("shaper_completes", 0), stats.get("shaper_slot_timeouts", 0), diag["last_op"],
                                diag["last_rc"], diag["last_lane"], diag["mbuf_free_min"], diag["stale_events"],
-                               diag["heals"], diag["lane_resets"], diag["breaker_resets"], " ".join(str(v) for v in diag["lane_fail"])])
-        if self.failure is None:
-            if stats["ble_errors"] > 0:
-                self.failure = "ble_errors = %d at %.0f s, last failing call %s rc=%d lane=%d (frequent: %s)" % (
-                    stats["ble_errors"], now - self.t0, diag["last_op"], diag["last_rc"], diag["last_lane"],
-                    ", ".join("%s rc=%d x%d" % t for t in diag["top"]))
-            elif stats.get("shaper_slot_timeouts", 0) > 0:
-                self.failure = "shaper_slot_timeouts = %d at %.0f s" % (stats["shaper_slot_timeouts"], now - self.t0)
-            elif diag["lane_resets"] > 0 or diag["breaker_resets"] > 0 or diag["breaker_suspended"]:
-                self.failure = "lane circuit breaker fired (lane_resets %d, consecutive breaker resets %d, suspended %d) at %.0f s" % (
-                    diag["lane_resets"], diag["breaker_resets"], diag["breaker_suspended"], now - self.t0)
-            elif self.mbuf_min < STRESS_MBUF_MIN:
-                self.failure = "mbuf pool low-water mark %d at %.0f s" % (self.mbuf_min, now - self.t0)
+                               diag["heals"], diag["lane_resets"], diag["breaker_resets"], " ".join(str(v) for v in diag["lane_fail"]),
+                               stats["uptime_ms"], diag["reset_reason"], diag["boot_count"], diag["transient"],
+                               diag["ctrl_resets"], diag["heap_free_kb"], diag["heap_min"]])
+        self.last_sample = (stats, diag)
+        problem = self.find_problem(now, stats, diag)
+        if problem is not None:
+            self.problems.append(problem)
+            if not self.continue_on_error and self.failure is None:
+                self.failure = problem
+        self.prev_uptime, self.prev_boot = stats["uptime_ms"], diag["boot_count"]
+
+    def find_problem(self, now, stats, diag):
+        """Text of the first NEW problem of this sample (a counter that grew since the last sample, a reboot), else None."""
+        when = now - self.t0
+        if self.prev_uptime is not None and (stats["uptime_ms"] < self.prev_uptime or diag["boot_count"] != self.prev_boot):
+            return "stick rebooted at %.0f s (uptime %d ms, boot_count %d, reset_reason %d)" % (
+                when, stats["uptime_ms"], diag["boot_count"], diag["reset_reason"])
+        grew = {key: value - self.seen.get(key, 0) for key, value in (
+            ("ble_errors", stats["ble_errors"]), ("slot_timeouts", stats.get("shaper_slot_timeouts", 0)),
+            ("lane_resets", diag["lane_resets"]), ("breaker_resets", diag["breaker_resets"]),
+            ("breaker_suspended", diag["breaker_suspended"]))}
+        self.seen.update({"ble_errors": stats["ble_errors"], "slot_timeouts": stats.get("shaper_slot_timeouts", 0),
+                          "lane_resets": diag["lane_resets"], "breaker_resets": diag["breaker_resets"],
+                          "breaker_suspended": diag["breaker_suspended"]})
+        if grew["ble_errors"] > 0:
+            return "ble_errors +%d (total %d) at %.0f s, last failing call %s rc=%d lane=%d (frequent: %s)" % (
+                grew["ble_errors"], stats["ble_errors"], when, diag["last_op"], diag["last_rc"], diag["last_lane"],
+                ", ".join("%s rc=%d x%d" % t for t in diag["top"]))
+        if grew["slot_timeouts"] > 0:
+            return "shaper_slot_timeouts = %d at %.0f s" % (stats["shaper_slot_timeouts"], when)
+        if grew["lane_resets"] > 0 or grew["breaker_resets"] > 0 or grew["breaker_suspended"] > 0:
+            return "lane circuit breaker fired (lane_resets %d, consecutive breaker resets %d, suspended %d) at %.0f s" % (
+                diag["lane_resets"], diag["breaker_resets"], diag["breaker_suspended"], when)
+        if self.mbuf_min < STRESS_MBUF_MIN and not self.mbuf_reported:
+            self.mbuf_reported = True
+            return "mbuf pool low-water mark %d at %.0f s" % (self.mbuf_min, when)
+        return None
 
     def hold(self, seconds, updates=True):
         """Keep the session alive for `seconds`: SET_UPDATE bursts, PINGs, samples. Stops early on a failure."""
@@ -921,7 +989,9 @@ class StressRunner:
             if updates and self.kinds:
                 sid = self.rng.choice(sorted(self.kinds))
                 self.counter += 1
-                self.link.command(MSG_SET_UPDATE, set_update_payload(sid, 0xFFF0, bytes([sid, self.counter & 0xFF] * 4)))
+                self.cmd(MSG_SET_UPDATE, set_update_payload(sid, 0xFFF0, bytes([sid, self.counter & 0xFF] * 4)))
+                if self.last_status == 7:
+                    self.kinds.pop(sid, None)              # the stick dropped the set (it would have sent EVT_SET_STOPPED)
             elif now - self.last_ping >= 0.25:
                 self.link.request(MSG_PING)
                 self.last_ping = now
@@ -959,21 +1029,25 @@ class StressRunner:
                     self.hold(1.0, updates=False)
         except DeviceError as exc:
             self.failure = self.failure or "device error: %s" % exc
+            self.problems.append("device error: %s" % exc)
         finally:
             try:
                 self.link.command(MSG_STOP_ALL)
             except DeviceError:
                 pass
-        if self.failure is None:
-            self.sample(self.clock())                             # final reading after the last phase
-        return self.failure is None
+        if not any(p.startswith("device error") for p in self.problems):
+            self.sample(self.clock())                             # final reading after the last phase (also after a failure)
+        return not self.problems
 
     def summary(self):
         """One line for the console."""
         elapsed = self.clock() - self.t0
-        return "%s after %.0f s, %d cycles, %d samples, mbuf low-water %s%s" % (
-            "FAIL" if self.failure else "PASS", elapsed, self.cycles, self.samples,
-            self.mbuf_min if self.mbuf_min != 255 else "n/a", ": " + self.failure if self.failure else "")
+        text = "%s after %.0f s, %d cycles, %d samples, mbuf low-water %s%s" % (
+            "FAIL" if self.problems else "PASS", elapsed, self.cycles, self.samples,
+            self.mbuf_min if self.mbuf_min != 255 else "n/a", ": " + self.problems[0] if self.problems else "")
+        if len(self.problems) > 1:
+            text += "\n  %d problems in total:\n    %s" % (len(self.problems), "\n    ".join(self.problems))
+        return text
 
 
 def cmd_stress(args):
@@ -987,9 +1061,13 @@ def cmd_stress(args):
         with open(log_path, "w", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(STRESS_CSV_HEADER)
-            runner = StressRunner(link, caps, args.seed, args.min_sets, args.max_sets, writer)
+            runner = StressRunner(link, caps, args.seed, args.min_sets, args.max_sets, writer,
+                                  continue_on_error=args.continue_on_error)
             ok = runner.run(args.minutes * 60.0)
             print(runner.summary())
+            if runner.last_sample is not None:           # the state at the end, read in the same session (no reopen!)
+                print("final diag:\n" + format_diag(runner.last_sample[1]))
+                print("final stats: " + " ".join("%s=%s" % kv for kv in runner.last_sample[0].items()))
             print("log: %s" % log_path)
     finally:
         link.close()
@@ -997,7 +1075,8 @@ def cmd_stress(args):
 
 
 STRESS_CSV_HEADER = ["time_s", "sets", "ble_errors", "shaper_slots", "shaper_completes", "slot_timeouts", "last_op",
-                     "last_rc", "last_lane", "mbuf_free_min", "stale_events", "heals", "lane_resets", "breaker_resets", "lane_fail"]
+                     "last_rc", "last_lane", "mbuf_free_min", "stale_events", "heals", "lane_resets", "breaker_resets", "lane_fail",
+                     "uptime_ms", "reset_reason", "boot_count", "transient", "ctrl_resets", "heap_free_kb", "heap_min"]
 
 
 def cmd_fuzz(args):
@@ -1544,11 +1623,13 @@ def build_parser():
                         help="SHAPER_MODE tuning: 0 off, 1 automatic, 2 always shaped (bench)")
     shaper.add_argument("--seconds", type=float, default=10.0)
     shaper.set_defaults(func=cmd_shaper)
-    stress = sub.add_parser("stress", help="firmware 0.4.1: soak test of the shaper, fails at the first ble_error")
+    stress = sub.add_parser("stress", help="firmware 0.4.1+: soak test of the shaper, fails at the first ble_error (or continues)")
     stress.add_argument("--minutes", type=float, default=30.0)
     stress.add_argument("--min-sets", type=int, default=6)
     stress.add_argument("--max-sets", type=int, default=16)
     stress.add_argument("--seed", type=int, default=1)
+    stress.add_argument("--continue-on-error", action="store_true",
+                        help="do not stop at the first problem: collect all, the exit code is still 1 if there was one")
     stress.add_argument("--log", default=None, help="CSV file (default stress-seed<N>.csv)")
     stress.set_defaults(func=cmd_stress)
     sub.add_parser("shell").set_defaults(func=cmd_shell)

@@ -52,6 +52,9 @@ target_compile_definitions(bc2_stress_tests PRIVATE BC2_HOST_TEST=1)
 target_link_libraries(bc2_stress_tests PRIVATE bc2_core)
 target_compile_options(bc2_stress_tests PRIVATE -Wall -Wextra -Werror)
 foreach(case baseline h1_update_fallback_race h1_stale_event_after_stop h1_termination_during_stop h4_ghost_instance_heals
-             breaker_poisoned_lane diag_names_the_failure random)
+             breaker_poisoned_lane diag_names_the_failure transient_memory_error_recovers
+             transient_memory_error_persists transient_update_recovers degraded_controller_is_reset repeated_controller_resets_keep_the_sets
+             rare_shortage_does_not_reset
+             other_error_not_transient random)
     add_test(NAME stress_${case} COMMAND bc2_stress_tests ${case})
 endforeach()

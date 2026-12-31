@@ -427,6 +427,9 @@ static void handle_get_diag(bc2_core_t *core, const bc2_frame_t *fr)
     bc2_shaper_fill_diag(&core->shaper, &diag);
     diag.breaker_resets = core->io.breaker_resets != NULL ? core->io.breaker_resets(core->io.ctx) : 0u;
     diag.breaker_suspended = core->breaker_suspended ? 1u : 0u;
+    if (core->io.platform_diag != NULL) {
+        core->io.platform_diag(core->io.ctx, &diag);
+    }
     bc2_frame_t frame;
     bc2_encode_diag(&frame, fr->seq, &diag);
     send_frame(core, &frame);

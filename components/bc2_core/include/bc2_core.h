@@ -49,6 +49,8 @@ typedef struct {
     uint8_t (*breaker_resets)(void *ctx);
     /** Optional: record one more circuit breaker reset (called right before hard_reset()). */
     void (*breaker_note)(void *ctx);
+    /** Optional: fill the platform part of GET_DIAG (reset reason, boot count, heap). */
+    void (*platform_diag)(void *ctx, bc2_diag_t *out);
 } bc2_io_ops_t;
 
 /** After this many consecutive circuit breaker resets the breaker stops resetting the chip (reset loop guard). */

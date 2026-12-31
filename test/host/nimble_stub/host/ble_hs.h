@@ -16,6 +16,9 @@
 #define BLE_HS_EINVAL 3
 #define BLE_HS_ENOENT 5
 #define BLE_HS_ENOMEM 6
+#define BLE_HS_ECONTROLLER 12
+#define BLE_HS_ENOMEM_EVT 20
+#define BLE_ERR_MEM_CAPACITY 0x07
 #define BLE_HS_ETIMEOUT 13
 #define BLE_HS_EBUSY 15
 #define BLE_HS_EDISABLED 30
@@ -85,6 +88,7 @@ int ble_gap_ext_adv_rsp_set_data(uint8_t instance, struct os_mbuf *data);
 int ble_gap_ext_adv_start(uint8_t instance, int duration, int max_events);
 int ble_gap_ext_adv_stop(uint8_t instance);
 int ble_gap_ext_adv_remove(uint8_t instance);
+void ble_hs_sched_reset(int reason);
 int ble_gap_ext_adv_active(uint8_t instance);
 int ble_gap_terminate(uint16_t conn_handle, uint8_t hci_reason);
 

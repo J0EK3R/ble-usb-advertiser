@@ -30,6 +30,8 @@
 
 #include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
+#include "esp_rom_sys.h"
+#include "freertos/task.h"
 #include "host/ble_hs.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -54,6 +56,7 @@ typedef struct {
     uint32_t stop_seq;    /**< number of op_stop() calls (a stop while the marker is queued needs a second round) */
     uint32_t marker_seq;  /**< stop_seq the queued marker was posted for */
     bool cfg_valid;       /**< the NimBLE instance is configured with @c cfg (so a slot may reuse it) */
+    bool lost;            /**< a controller reset removed the instance: op_stop() has nothing to stop any more */
     struct {
         uint8_t flags;
         int8_t tx_power;
@@ -78,6 +81,7 @@ static volatile bool s_synced;                               /* host synced with
 static int s_connections;                                    /* currently open (to be terminated) links */
 static uint8_t s_mac[6];                                     /* Bluetooth MAC, display order */
 static struct ble_npl_event s_guard_ev[MAX_SETS];            /* marker events (one per lane, reused) */
+static uint64_t s_sd_hist;                                   /* last 64 set_data calls, bit set = first try hit HCI 0x07 (s_mux) */
 static uint32_t s_fallback_updates;                          /* debug: updates needing stop/set/start */
 
 /** Failure statistics of the adapter, reported by GET_DIAG (guarded by s_mux). */
@@ -86,7 +90,7 @@ static struct {
     uint8_t last_op, last_lane;                              /* the last failed NimBLE call */
     uint16_t last_rc;
     struct { uint8_t op; uint16_t rc; uint32_t count; } rc_hist[DIAG_TABLE];
-    uint32_t stale_events, heals, mbuf_alloc_fail;
+    uint32_t stale_events, heals, mbuf_alloc_fail, transient, ctrl_resets;
     int mbuf_free_min;                                       /* lowest os_msys_num_free() seen, -1 = never sampled */
 } s_diag = {.mbuf_free_min = -1};
 
@@ -326,6 +330,109 @@ static uint16_t rc16(int rc)
     return (uint16_t)(rc & 0xFFFF);
 }
 
+/**
+ * True if @p rc says "the controller / host is out of memory right now": HCI 0x07 (Memory Capacity Exceeded) or
+ * the host's own ENOMEM. These are momentary shortages (the controller frees the memory of a removed instance
+ * lazily, a burst of configure / set_data can overtake it), not a broken lane, so a start is retried once.
+ */
+static bool is_transient_memory_error(uint16_t rc)
+{
+    return rc == BLE_HS_HCI_ERR(BLE_ERR_MEM_CAPACITY) || rc == BLE_HS_ENOMEM || rc == BLE_HS_ENOMEM_EVT;
+}
+
+/** Pause before the retry of a whole start that failed for lack of memory (one FreeRTOS tick at 100 Hz). */
+#define TRANSIENT_RETRY_DELAY_MS 10u
+/**
+ * Pauses before the retries of set_data after HCI 0x07 (task 243 bench: the shortage lasts about 3 ms, rarely
+ * longer than 20 ms). Short pauses busy-wait, because a FreeRTOS tick is 10 ms; the long ones sleep.
+ */
+static const uint32_t SET_DATA_RETRY_US[] = {1000u, 2000u, 4000u, 8000u, 16000u};
+#define SET_DATA_RETRIES ((unsigned)(sizeof(SET_DATA_RETRY_US) / sizeof(SET_DATA_RETRY_US[0])))
+#define SLEEP_THRESHOLD_US 5000u
+
+/** Wait @p us microseconds: spin for short pauses, give the CPU away (at least one tick) for long ones. */
+static void pause_us(uint32_t us)
+{
+    if (us < SLEEP_THRESHOLD_US) {
+        esp_rom_delay_us(us);
+        return;
+    }
+    const uint32_t ticks = pdMS_TO_TICKS(us / 1000u);
+    vTaskDelay(ticks > 0 ? ticks : 1);
+}
+
+/** The controller counts as degraded when this many of the last 64 set_data calls hit HCI 0x07 (normal: 0 - 2). */
+#define DEGRADED_FAILS 16
+
+/**
+ * The controller answers HCI 0x07 to a large share of set_data calls and only a reset cures it (task 243 bench: after
+ * minutes of clean running the share jumps to ~40 % and stays there; stop_all does not help). Reset the controller
+ * through the host (HCI Reset): every instance is gone afterwards, the lanes are reported as failed so the shaper
+ * restarts their sets, and op_stop() accepts the vanished instances.
+ */
+static void recover_controller(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_diag.ctrl_resets++;
+    s_sd_hist = 0;
+    s_synced = false;                                        /* ops answer NOT_READY until the host synced again */
+    for (uint8_t id = 0; id < MAX_SETS; id++) {
+        const bool was_active = s_inst[id].active;
+        s_inst[id].cfg_valid = false;
+        s_inst[id].lost = true;
+        s_inst[id].slot = false;
+        s_inst[id].needs_restart = false;
+        s_inst[id].active = false;
+        s_done &= ~(1u << id);
+        if (was_active) {
+            s_fail[id].pending = true;
+            s_fail[id].reason = BC2_STOP_BLE_ERROR;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    ble_hs_sched_reset(BLE_HS_ECONTROLLER);
+}
+
+/** Record whether a set_data call hit a memory shortage; true if the controller now counts as degraded. */
+static bool note_set_data_outcome(bool shortage)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_sd_hist = (s_sd_hist << 1) | (shortage ? 1u : 0u);
+    const bool degraded = __builtin_popcountll(s_sd_hist) >= DEGRADED_FAILS;
+    portEXIT_CRITICAL(&s_mux);
+    return degraded;
+}
+
+/**
+ * ble_gap_ext_adv_set_data() with up to @p retries retries after a momentary memory shortage of the controller.
+ * The bench (task 243) showed HCI 0x07 on 4 % of the set_data calls while an instance was just configured, had just
+ * ended its slot or was updated during an advertising event: the controller needs a moment to release the data buffer
+ * of the previous event. Every retry builds a new mbuf (the call consumes it).
+ */
+static int set_data_retry(bc2_diag_op_t op, uint8_t id, const uint8_t *ad, size_t ad_len, unsigned retries)
+{
+    int rc = note_rc(op, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
+    const bool shortage = rc != 0 && is_transient_memory_error(rc16(rc));
+    if (note_set_data_outcome(shortage)) {
+        recover_controller();
+        return rc != 0 ? rc : BLE_HS_ECONTROLLER;           /* the instance is gone with the reset: report the start as failed */
+    }
+    if (!shortage || retries == 0) {
+        return rc;
+    }
+    portENTER_CRITICAL(&s_mux);
+    s_diag.transient++;
+    portEXIT_CRITICAL(&s_mux);
+    for (unsigned i = 0; i < retries && i < SET_DATA_RETRIES && rc != 0 && is_transient_memory_error(rc16(rc)); i++) {
+        pause_us(SET_DATA_RETRY_US[i]);
+        rc = note_rc(op, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
+    }
+    if (rc != 0 && is_transient_memory_error(rc16(rc))) {
+        recover_controller();                               /* a shortage that outlasts 30 ms is no hiccup any more */
+    }
+    return rc;
+}
+
 /* ------------------------------------------------------------------------- */
 /* bc2_ble_ops_t implementation                                               */
 /* ------------------------------------------------------------------------- */
@@ -388,7 +495,7 @@ static int configure_instance(uint8_t id, const bc2_set_params_t *p, const uint8
         rc = note_rc(BC2_DIAG_OP_SET_ADDR, id, ble_gap_ext_adv_set_addr(id, &addr));
     }
     if (rc == 0) {
-        rc = note_rc(BC2_DIAG_OP_SET_DATA, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
+        rc = set_data_retry(BC2_DIAG_OP_SET_DATA, id, ad, ad_len, SET_DATA_RETRIES);
     }
     if (rc == 0 && params.scannable) {
         rc = set_empty_scan_response(id);
@@ -396,10 +503,9 @@ static int configure_instance(uint8_t id, const bc2_set_params_t *p, const uint8
     return rc;
 }
 
-static bc2_status_t op_start(void *ctx, uint8_t id, const bc2_set_params_t *p, int8_t *applied_tx,
-                             uint16_t *rc_out)
+/** One start attempt: configure (or reuse), set the data, start. On failure the instance is removed again. */
+static bc2_status_t start_once(uint8_t id, const bc2_set_params_t *p, int8_t *applied_tx, uint16_t *rc_out)
 {
-    (void)ctx;
     if (!s_synced) {
         *rc_out = RC_NOT_READY;
         return BC2_ERR_BLE_ERROR;
@@ -414,12 +520,13 @@ static bc2_status_t op_start(void *ctx, uint8_t id, const bc2_set_params_t *p, i
     portENTER_CRITICAL(&s_mux);
     reuse = p->reuse && same_config(&s_inst[id], p);
     s_done &= ~(1u << id);                           /* a completion of an earlier slot must not count for this one */
+    s_inst[id].lost = false;                         /* this start creates the instance again */
     portEXIT_CRITICAL(&s_mux);
 
     int rc;
     if (reuse) {
         /* Identical configuration of an idle instance: only the data changes (about 2 HCI commands, not 6). */
-        rc = note_rc(BC2_DIAG_OP_SET_DATA, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
+        rc = set_data_retry(BC2_DIAG_OP_SET_DATA, id, ad, ad_len, SET_DATA_RETRIES);
     } else {
         bool had_config;
         portENTER_CRITICAL(&s_mux);
@@ -472,6 +579,25 @@ static bc2_status_t op_start(void *ctx, uint8_t id, const bc2_set_params_t *p, i
     return BC2_OK;
 }
 
+static bc2_status_t op_start(void *ctx, uint8_t id, const bc2_set_params_t *p, int8_t *applied_tx,
+                             uint16_t *rc_out)
+{
+    (void)ctx;
+    bc2_status_t st = start_once(id, p, applied_tx, rc_out);
+    if (st != BC2_OK && is_transient_memory_error(*rc_out)) {
+        /* start_once() removed the instance. Give the controller a moment to release memory, then configure
+         * from scratch (never the reuse path: the instance is gone). Only a repeated failure is an error. */
+        portENTER_CRITICAL(&s_mux);
+        s_diag.transient++;
+        portEXIT_CRITICAL(&s_mux);
+        vTaskDelay(pdMS_TO_TICKS(TRANSIENT_RETRY_DELAY_MS));
+        bc2_set_params_t again = *p;
+        again.reuse = false;
+        st = start_once(id, &again, applied_tx, rc_out);
+    }
+    return st;
+}
+
 static bc2_status_t op_update(void *ctx, uint8_t id, uint16_t mfr_id, const uint8_t *data, uint8_t len,
                               uint16_t *rc_out)
 {
@@ -489,7 +615,8 @@ static bc2_status_t op_update(void *ctx, uint8_t id, uint16_t mfr_id, const uint
         return BC2_ERR_PAYLOAD_TOO_LARGE;
     }
     /* Fast path: change the data of the running instance (legal for legacy PDUs). */
-    int rc = note_rc(BC2_DIAG_OP_UPDATE_SET_DATA, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
+    /* A slot lane ignores a failed update (the shaper sends the new data with the next slot): no waiting there. */
+    int rc = set_data_retry(BC2_DIAG_OP_UPDATE_SET_DATA, id, ad, ad_len, max_events > 0 ? 0u : SET_DATA_RETRIES);
     bool fallback_used = false;
     if (rc != 0 && max_events > 0) {
         /* A slot lane: never restart it here. The slot may be over already (its completion still queued), a restart
@@ -503,7 +630,7 @@ static bc2_status_t op_update(void *ctx, uint8_t id, uint16_t mfr_id, const uint
         s_fallback_updates++;
         rc = note_rc(BC2_DIAG_OP_STOP, id, ble_gap_ext_adv_stop(id));
         if (rc == 0 || rc == BLE_HS_EALREADY) {
-            rc = note_rc(BC2_DIAG_OP_UPDATE_FALLBACK, id, ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len)));
+            rc = set_data_retry(BC2_DIAG_OP_UPDATE_FALLBACK, id, ad, ad_len, SET_DATA_RETRIES);
         }
         if (rc == 0) {
             rc = note_rc(BC2_DIAG_OP_UPDATE_FALLBACK, id, ble_gap_ext_adv_start(id, 0, 0));
@@ -542,11 +669,19 @@ static bool op_stop(void *ctx, uint8_t id)
         }
     }
     portEXIT_CRITICAL(&s_mux);
-    int rc = note_rc(BC2_DIAG_OP_STOP, id, ble_gap_ext_adv_stop(id));
-    bool ok = rc == 0 || rc == BLE_HS_EALREADY;
-    if (ok) {
-        rc = note_rc(BC2_DIAG_OP_REMOVE, id, ble_gap_ext_adv_remove(id));   /* free the instance for new parameters */
-        ok = rc == 0 || rc == BLE_HS_EALREADY || rc == BLE_HS_ENOENT;
+    bool lost;
+    portENTER_CRITICAL(&s_mux);
+    lost = s_inst[id].lost;                          /* a controller reset removed the instance */
+    s_inst[id].lost = false;
+    portEXIT_CRITICAL(&s_mux);
+    bool ok = true;
+    if (!lost) {
+        int rc = note_rc(BC2_DIAG_OP_STOP, id, ble_gap_ext_adv_stop(id));
+        ok = rc == 0 || rc == BLE_HS_EALREADY;
+        if (ok) {
+            rc = note_rc(BC2_DIAG_OP_REMOVE, id, ble_gap_ext_adv_remove(id));   /* free the instance for new parameters */
+            ok = rc == 0 || rc == BLE_HS_EALREADY || rc == BLE_HS_ENOENT;
+        }
     }
     if (post_marker) {
         /* ... until the marker: posted only AFTER stop / remove, so a termination that the controller generated
@@ -598,6 +733,8 @@ static void op_get_diag(void *ctx, bc2_diag_t *out)
         }
     }
     out->stale_events = s_diag.stale_events > 0xFFFFu ? 0xFFFFu : (uint16_t)s_diag.stale_events;
+    out->ctrl_resets = s_diag.ctrl_resets > 0xFFFFu ? 0xFFFFu : (uint16_t)s_diag.ctrl_resets;
+    out->transient = s_diag.transient > 0xFFFFu ? 0xFFFFu : (uint16_t)s_diag.transient;
     out->heals = s_diag.heals > 0xFFFFu ? 0xFFFFu : (uint16_t)s_diag.heals;
     out->mbuf_free_min = s_diag.mbuf_free_min < 0 ? 255u : (s_diag.mbuf_free_min > 254 ? 254u : (uint8_t)s_diag.mbuf_free_min);
     out->mbuf_alloc_fail = s_diag.mbuf_alloc_fail > 0xFFFFu ? 0xFFFFu : (uint16_t)s_diag.mbuf_alloc_fail;
@@ -669,6 +806,7 @@ void bc2_ble_host_test_reset(void)
     s_done = 0;
     s_connections = 0;
     s_fallback_updates = 0;
+    s_sd_hist = 0;
     memset(&s_diag, 0, sizeof(s_diag));
     s_diag.mbuf_free_min = -1;
     s_synced = false;

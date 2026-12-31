@@ -16,8 +16,8 @@ def H(text):
 
 
 GV_HELLO = H("B2 06 01 1C 01 03 E8 03 A6 1C")
-GV_HELLO_RSP = H("B2 25 81 1C 42 43 32 41 44 56 00 01 03 00 04 01 05 18 1B 20 00 00 40 E8 03 24 0A BC 11 22 33 "
-                 "07 04 38 1F 04 03 10 05 EB 1D")
+GV_HELLO_RSP = H("B2 25 81 1C 42 43 32 41 44 56 00 01 03 00 04 02 05 18 1B 20 00 00 40 E8 03 24 0A BC 11 22 33 "
+                 "07 04 38 1F 04 03 10 05 EE 44")
 GV_STATS_RSP = H("B2 3E A2 22 C0 D4 01 00 88 13 00 00 02 00 00 00 03 00 00 00 C0 12 00 00 01 00 00 00 62 02 00 00 "
                  "BA 04 00 00 80 AD 2C 00 00 00 00 00 C0 12 00 00 B6 12 00 00 03 00 00 00 A0 00 00 00 00 00 00 00 "
                  "62 02")
@@ -48,7 +48,7 @@ class ShaperFramingTests(unittest.TestCase):
     def test_hello_rsp_extended(self):
         caps = bc2adv.parse_hello_rsp(bc2adv.Decoder().feed(GV_HELLO_RSP, 0)[0].payload)
         self.assertEqual("1.3", caps["proto"])
-        self.assertEqual("0.4.1", caps["fw"])
+        self.assertEqual("0.4.2", caps["fw"])
         self.assertEqual((5, 3, 16, 5), (caps["max_sets"], caps["shaper_flags"], caps["max_virtual_sets"],
                                          caps["physical_sets"]))
 

@@ -49,6 +49,9 @@ void nstub_terminate_during_stop(bool on);
 /** The chip resets: instances, queued events and faults are gone (what the circuit breaker is for). */
 void nstub_chip_reset(void);
 
+/** Number of controller resets the host performed (ble_hs_sched_reset) since nstub_reset(). */
+int nstub_host_resets(void);
+
 /** Number of chip resets since nstub_reset(). */
 int nstub_chip_resets(void);
 

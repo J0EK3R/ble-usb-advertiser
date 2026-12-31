@@ -46,8 +46,8 @@ python tools/bc2adv.py shell                       # interactive: start/update/s
 python tools/bc2adv.py bench --set 0 --rate 50 --seconds 10
 python tools/bc2adv.py fuzz
 python tools/bc2adv.py stats                       # counters (protocol 1.2; with 1.3 firmware also the shaper counters)
-python tools/bc2adv.py diag                        # firmware 0.4.1: which BLE call failed with which rc, mbuf pool, per-lane failures
-python tools/bc2adv.py stress --minutes 30         # firmware 0.4.1: long start/stop/update soak, fails at the first ble_error
+python tools/bc2adv.py diag                        # firmware 0.4.1+: which BLE call failed with which rc, mbuf pool, per-lane failures; 0.4.2: reset reason, boot count, heap
+python tools/bc2adv.py stress --minutes 30         # firmware 0.4.1+: long start/stop/update soak, fails at the first ble_error; --continue-on-error collects all problems
 python tools/bc2adv.py tuning                      # read all tuning values; `tuning shaper_mode 2` changes one
 python tools/bc2adv.py shaper --sets 8 --rate 20 --seconds 10    # 8 virtual sets, 20 updates/s, prints the shaper counters
 ```

@@ -55,6 +55,7 @@ static struct {
     int fail_rc[NSTUB_FN_COUNT];
     int poison_lane, poison_rc;
     int chip_resets;
+    int host_resets;
     bool terminate_during_stop;
 } g;
 
@@ -85,6 +86,7 @@ void nstub_reset(uint32_t seed)
     g.delay_min = g.delay_max = 0;
     g.pool_free = g.pool_min = POOL_SIZE;
     g.chip_resets = 0;
+    g.host_resets = 0;
 }
 
 void nstub_sync(void)
@@ -121,6 +123,16 @@ void nstub_chip_reset(void)
     g.pool_free = POOL_SIZE;
 }
 
+/** The host resets the controller (HCI Reset): instances, queued events and injected faults are gone, then it syncs again. */
+void ble_hs_sched_reset(int reason)
+{
+    (void)reason;
+    clear_chip();
+    g.host_resets++;
+    nstub_sync();
+}
+
+int nstub_host_resets(void) { return g.host_resets; }
 int nstub_chip_resets(void) { return g.chip_resets; }
 bool nstub_host_active(uint8_t lane) { return g.inst[lane].op_adv; }
 bool nstub_ctrl_on(uint8_t lane) { return g.inst[lane].ctrl_on; }

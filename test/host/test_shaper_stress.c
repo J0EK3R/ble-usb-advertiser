@@ -351,6 +351,149 @@ static int case_diag_names_the_failure(void)
     return 0;
 }
 
+/**
+ * A momentary "memory capacity exceeded" (HCI 0x07) of the controller on set_data (task 243 bench: rc 519 on a fresh
+ * configure) is retried once by the adapter: the set runs, no ble_error is counted, only the transient counter.
+ */
+static int case_transient_memory_error_recovers(void)
+{
+    rig_init(7);
+    g_rig.tuning.shaper_mode = 2;
+    nstub_fail_next(NSTUB_FN_SET_DATA, 1, BLE_HS_HCI_ERR(0x07));
+    CHECK(start_many(8) == 0);
+    rig_run(500);
+    bc2_diag_t d;
+    memset(&d, 0, sizeof(d));
+    g_rig.ble->get_diag(g_rig.ble->ctx, &d);
+    printf("  transient %u, ble_errors %u, slots %u\n", d.transient, g_rig.stats.ble_errors, g_rig.stats.shaper_slots);
+    CHECK(d.transient == 1);
+    CHECK(g_rig.stats.ble_errors == 0);
+    CHECK(g_rig.stats.shaper_slots > 0);
+    CHECK(d.top[0].op == BC2_DIAG_OP_SET_DATA && d.top[0].rc == BLE_HS_HCI_ERR(0x07));   /* still visible in the history */
+    return 0;
+}
+
+/**
+ * A shortage that outlasts all retries resets the controller at once; the condition is gone afterwards (the stub
+ * models the cure), the interrupted start is repeated and the sets run.
+ */
+static int case_transient_memory_error_persists(void)
+{
+    rig_init(8);
+    g_rig.tuning.shaper_mode = 2;
+    nstub_fail_next(NSTUB_FN_SET_DATA, 100, BLE_HS_HCI_ERR(0x07));   /* outlasts every retry */
+    CHECK(start_many(8) == 0);
+    rig_run(500);
+    bc2_diag_t d;
+    memset(&d, 0, sizeof(d));
+    g_rig.ble->get_diag(g_rig.ble->ctx, &d);
+    CHECK(d.transient == 2);                         /* the set_data retries, then the whole-start retry (after the reset) */
+    CHECK(d.ctrl_resets == 1 && nstub_host_resets() == 1);
+    CHECK(g_rig.stats.ble_errors == 0);              /* the start worked after the controller reset */
+    CHECK(g_rig.chip_resets_honoured == 0);
+    CHECK(g_rig.stats.shaper_slots > 0);
+    return 0;
+}
+
+/**
+ * Direct mode: the in-place update of a running set hits HCI 0x07 (the bench saw 219 of them in 4 minutes, and the host
+ * got BLE_ERROR for its SET_UPDATE). The adapter waits and repeats set_data: the update succeeds.
+ */
+static int case_transient_update_recovers(void)
+{
+    rig_init(10);
+    CHECK(start_many(3) == 0);
+    rig_run(100);
+    const uint8_t data[4] = {1, 99, 3, 4};
+    uint16_t rc = 0;
+    nstub_fail_next(NSTUB_FN_SET_DATA, 3, BLE_HS_HCI_ERR(0x07));
+    const bc2_status_t st = bc2_shaper_update(&g_rig.sh, 1, 0xFFF0, data, sizeof(data), &g_rig.tuning, &rc, g_rig.now);
+    bc2_diag_t d;
+    memset(&d, 0, sizeof(d));
+    g_rig.ble->get_diag(g_rig.ble->ctx, &d);
+    CHECK(st == BC2_OK);
+    CHECK(d.transient == 1);
+    CHECK(g_rig.stats.ble_errors == 0);
+    return 0;
+}
+
+/**
+ * The controller degrades (task 243 bench): a large share of set_data calls answers HCI 0x07 from one moment on, and
+ * only a reset cures it. The adapter notices the share, resets the controller through the host and the shaper restarts
+ * its sets: afterwards the slots run again and no chip reset was needed.
+ */
+static int case_degraded_controller_is_reset(void)
+{
+    rig_init(11);
+    g_rig.tuning.shaper_mode = 2;
+    CHECK(start_many(8) == 0);
+    rig_run(500);
+    nstub_fail_next(NSTUB_FN_SET_DATA, 100000, BLE_HS_HCI_ERR(0x07));   /* from now on (until the reset) every set_data fails */
+    rig_run(3000);
+    bc2_diag_t d;
+    memset(&d, 0, sizeof(d));
+    g_rig.ble->get_diag(g_rig.ble->ctx, &d);
+    printf("  controller resets %u (host %d), chip resets %d, ble_errors %u\n", d.ctrl_resets, nstub_host_resets(),
+           g_rig.chip_resets_honoured, g_rig.stats.ble_errors);
+    CHECK(d.ctrl_resets == 1);
+    CHECK(nstub_host_resets() == 1);
+    CHECK(g_rig.chip_resets_honoured == 0);          /* the soft reset was enough: no chip reset, no endless errors */
+    const unsigned slots_after_reset = g_rig.stats.shaper_slots;
+    rig_run(1000);
+    CHECK(g_rig.stats.shaper_slots > slots_after_reset + 50);   /* the sets run again */
+    return 0;
+}
+
+/** Several controller resets far apart never cost a set: its failures are only counted while they are consecutive. */
+static int case_repeated_controller_resets_keep_the_sets(void)
+{
+    rig_init(13);
+    g_rig.tuning.shaper_mode = 2;
+    CHECK(start_many(8) == 0);
+    for (int i = 0; i < 4; i++) {
+        rig_run(1000);
+        nstub_fail_next(NSTUB_FN_SET_DATA, 100000, BLE_HS_HCI_ERR(0x07));
+        rig_run(1500);
+    }
+    rig_run(1000);
+    CHECK(nstub_host_resets() == 4);
+    for (unsigned i = 0; i < 8; i++) {
+        CHECK(g_rig.sh.vs[i].active);                /* no set was dropped */
+    }
+    return 0;
+}
+
+/** A single stray shortage among many calls never resets the controller. */
+static int case_rare_shortage_does_not_reset(void)
+{
+    rig_init(12);
+    g_rig.tuning.shaper_mode = 2;
+    CHECK(start_many(8) == 0);
+    for (int i = 0; i < 20; i++) {
+        nstub_fail_next(NSTUB_FN_SET_DATA, 1, BLE_HS_HCI_ERR(0x07));
+        rig_run(300);
+    }
+    CHECK(nstub_host_resets() == 0);
+    CHECK(g_rig.stats.ble_errors == 0);
+    return 0;
+}
+
+/** An error that is not a memory shortage (EBUSY-like HCI 0x0C) is not retried by the transient path. */
+static int case_other_error_not_transient(void)
+{
+    rig_init(9);
+    g_rig.tuning.shaper_mode = 2;
+    nstub_fail_next(NSTUB_FN_SET_DATA, 1, BLE_HS_HCI_ERR(0x0C));
+    CHECK(start_many(8) == 0);
+    rig_run(500);
+    bc2_diag_t d;
+    memset(&d, 0, sizeof(d));
+    g_rig.ble->get_diag(g_rig.ble->ctx, &d);
+    CHECK(d.transient == 0);
+    CHECK(g_rig.stats.ble_errors == 1);
+    return 0;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Randomized run                                                             */
 /* ------------------------------------------------------------------------- */
@@ -436,6 +579,13 @@ static const struct {
     {"h4_ghost_instance_heals", case_h4_ghost_instance_heals},
     {"breaker_poisoned_lane", case_breaker_poisoned_lane},
     {"diag_names_the_failure", case_diag_names_the_failure},
+    {"transient_memory_error_recovers", case_transient_memory_error_recovers},
+    {"transient_memory_error_persists", case_transient_memory_error_persists},
+    {"transient_update_recovers", case_transient_update_recovers},
+    {"degraded_controller_is_reset", case_degraded_controller_is_reset},
+    {"repeated_controller_resets_keep_the_sets", case_repeated_controller_resets_keep_the_sets},
+    {"rare_shortage_does_not_reset", case_rare_shortage_does_not_reset},
+    {"other_error_not_transient", case_other_error_not_transient},
     {"random", case_random},
 };
 

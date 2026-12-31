@@ -283,6 +283,12 @@ void bc2_encode_diag(bc2_frame_t *out, uint8_t seq, const bc2_diag_t *d)
     memcpy(&p[o + 10u], d->lane_fail, BC2_DIAG_LANES);
     p[o + 10u + BC2_DIAG_LANES] = d->breaker_resets;
     p[o + 11u + BC2_DIAG_LANES] = d->breaker_suspended;
+    p[o + 12u + BC2_DIAG_LANES] = d->reset_reason;
+    put_u16(&p[o + 13u + BC2_DIAG_LANES], d->boot_count);
+    put_u16(&p[o + 15u + BC2_DIAG_LANES], d->transient);
+    put_u16(&p[o + 17u + BC2_DIAG_LANES], d->ctrl_resets);
+    put_u16(&p[o + 19u + BC2_DIAG_LANES], d->heap_free_kb);
+    put_u32(&p[o + 21u + BC2_DIAG_LANES], d->heap_min);
     out->len = BC2_DIAG_RSP_LEN;
 }
 

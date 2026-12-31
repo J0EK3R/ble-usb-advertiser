@@ -802,7 +802,7 @@ Produced with `tools/bc2adv.py` and checked byte-exact by `test/host/test_tuning
 | Frame | Bytes |
 |-------|-------|
 | HELLO seq 28, proto 1.3, keep-alive 1000 | `B2 06 01 1C 01 03 E8 03 A6 1C` |
-| HELLO_RSP seq 28: proto 1.3, fw 0.4.1, 5 sets, 24/27, interval 32..16384, keep-alive 1000, id 24:0A:BC:11:22:33, GATT block `07 04 38 1F 04`, shaper block `03 10 05` (35 bytes) | `B2 25 81 1C 42 43 32 41 44 56 00 01 03 00 04 01 05 18 1B 20 00 00 40 E8 03 24 0A BC 11 22 33 07 04 38 1F 04 03 10 05 EB 1D` |
+| HELLO_RSP seq 28: proto 1.3, fw 0.4.2, 5 sets, 24/27, interval 32..16384, keep-alive 1000, id 24:0A:BC:11:22:33, GATT block `07 04 38 1F 04`, shaper block `03 10 05` (35 bytes) | `B2 25 81 1C 42 43 32 41 44 56 00 01 03 00 04 02 05 18 1B 20 00 00 40 E8 03 24 0A BC 11 22 33 07 04 38 1F 04 03 10 05 EE 44` |
 | SET_TUNING seq 29, SHAPER_MODE = 2 | `B2 07 22 1D 04 02 00 00 00 9A C8` |
 | SET_TUNING seq 30, MIN_SENDS = 5 | `B2 07 22 1E 06 05 00 00 00 D4 13` |
 | GET_TUNING seq 31, SHAPER_STATE | `B2 03 21 1F 08 AF 3C` |
@@ -830,7 +830,7 @@ code. STATS_RSP is already at the 60 byte frame maximum, so the diagnostics have
 version stays 1.3. A firmware older than 0.4.1 answers `ACK(GET_DIAG, UNKNOWN_CMD)`, a 0.4.1 firmware answers before
 `HELLO` with `NO_SESSION` like every request. The counters run from power-up (HELLO and `GET_STATS reset` do not clear them).
 
-**GET_DIAG (0x23)**: empty payload (`BAD_LENGTH` otherwise). **DIAG_RSP (0xA3)**, 47 bytes (a host reads at least the first 45; an earlier 0.4.1 build sent 45), little endian:
+**GET_DIAG (0x23)**: empty payload (`BAD_LENGTH` otherwise). **DIAG_RSP (0xA3)**, 60 bytes since firmware 0.4.2 (a host reads at least the first 45; 0.4.1 sent 47, an earlier 0.4.1 build 45; fields beyond the received length count as 0), little endian:
 
 | Offset | Size | Field | Meaning |
 |--------|------|-------|---------|
@@ -847,6 +847,22 @@ version stays 1.3. A firmware older than 0.4.1 answers `ACK(GET_DIAG, UNKNOWN_CM
 | 29 | 16 | lane_fail[16] | failed scheduler / direct starts per lane, saturating at 255 |
 | 45 | 1 | breaker_resets | consecutive chip resets of the circuit breaker, kept in RTC memory across the reset (0 after power-on and after 10 min stable uptime) |
 | 46 | 1 | breaker_suspended | 1 = the breaker wanted to reset again but the reset loop guard refused (until the next reboot) |
+| 47 | 1 | reset_reason | firmware 0.4.2: `esp_reset_reason()` of the last boot (1 power-on, 3 software, 4 panic, 6 task watchdog, 9 brownout ...) |
+| 48 | 2 | boot_count | firmware 0.4.2: boots since power-on (RTC memory, so a software reset or crash counts, a power-on starts at 1) |
+| 50 | 2 | transient | firmware 0.4.2: starts the adapter retried once after a momentary memory shortage (HCI error 0x07, host ENOMEM); a retry that works is not a `ble_error` |
+| 52 | 2 | ctrl_resets | firmware 0.4.2: BLE controller resets the adapter performed because HCI 0x07 became persistent (see below) |
+| 54 | 2 | heap_free_kb | firmware 0.4.2: free heap in KiB now |
+| 56 | 4 | heap_min | firmware 0.4.2: lowest free heap since boot |
+
+**Transient memory errors (0.4.2).** The controller answers a configure / set_data burst with HCI error 0x07 (rc 519 =
+0x200 + 7) when it cannot get the memory at that moment. The adapter removes the instance, waits 10 ms and configures it
+once more from scratch (never through the reuse path). Only if the retry fails too the start counts as an error of the lane
+(`ble_errors`, back-off, circuit breaker as before). The first failure stays visible in the "most frequent failures" list.
+`set_data` itself is retried up to 5 times with growing pauses (1, 2, 4, 8, 16 ms); a shortage that outlasts all of them
+resets the controller at once (see below). The bench showed that the controller can also degrade for good after minutes of clean running (a large share of all `set_data` calls then fails, `stop_all` does
+not help). When 16 of the last 64 `set_data` calls hit HCI 0x07 the adapter resets the controller through the host (HCI
+Reset, `ctrl_resets` counts it): all instances vanish, the running lanes are reported as failed so the shaper starts their
+sets again, GATT links drop like after any controller reset. A stop that returns rc 2 (`BLE_HS_EALREADY`) means "was not advertising any more" and is not an error.
 
 Operations: 1 configure, 2 set_addr, 3 set_data (start), 4 rsp_set_data, 5 start, 6 stop, 7 remove,
 8 update_set_data (in-place update), 9 update_fallback (stop / set_data / start of a direct set), 10 restart (after
