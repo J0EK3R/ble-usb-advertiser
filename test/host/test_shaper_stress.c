@@ -22,6 +22,7 @@
 #include "nimble_stub.h"
 
 void bc2_ble_host_test_reset(void);
+extern void (*bc2_ble_host_test_race_hook)(void);   /* bc2_ble.c: runs where the host task could preempt the core task */
 
 /* ------------------------------------------------------------------------- */
 /* Rig: shaper + real adapter + simulated NimBLE                              */
@@ -624,6 +625,40 @@ static int case_ctrl_reset_stop_after_window_resets_chip(void)
     return 0;
 }
 
+/** Race hook: the host task finishes the controller reset (on_sync) right now. */
+static void hook_finish_reset(void)
+{
+    bc2_ble_host_test_race_hook = NULL;              /* once */
+    nstub_sync();
+}
+
+/**
+ * Interleaving (task 243, 0.4.4): the core task saw "not synced" and refuses a start, then the host task delivers the
+ * sync before the refusal chooses its rc. The reset is over, so the answer must be RESETTING (no error, the shaper
+ * retries); 0.4.3 answered NOT_READY 0xFFFF there, which counted as a ble_error although the reset was 2 s old news.
+ */
+static int case_ctrl_reset_sync_arrives_during_refusal(void)
+{
+    rig_init(40);
+    g_rig.tuning.shaper_mode = 2;
+    nstub_set_sync_delay(300);
+    CHECK(start_many(4) == 0);
+    rig_run(200);
+    CHECK(g_rig.ble->bench_ctrl_reset(g_rig.ble->ctx));
+    CHECK(nstub_sync_pending());
+    const uint8_t data[4] = {7, 2, 3, 4};
+    uint16_t rc = 0;
+    int8_t tx = 0;
+    const bc2_set_params_t p = {.flags = 0x01, .interval = 32, .tx_power = BC2_TX_POWER_MAX, .mfr_id = 0xFFF0,
+                                .data_len = sizeof(data), .data = data};
+    bc2_ble_host_test_race_hook = hook_finish_reset;
+    CHECK(g_rig.ble->start(g_rig.ble->ctx, 5, &p, &tx, &rc) == BC2_ERR_BLE_ERROR);
+    CHECK(!nstub_sync_pending());                    /* the hook ran: the sync arrived in between */
+    CHECK(rc == BC2_RC_RESETTING);
+    CHECK(get_diag().last_op != BC2_DIAG_OP_START || get_diag().last_rc != 0xFFFF);   /* nothing recorded as a fault */
+    return 0;
+}
+
 /**
  * Stops win during the reset window (shaped mode): SET_STOP of one set and STOP_ALL while the sync is pending. Afterwards
  * the stopped sets never transmit again (no slot may bring them back), the others do.
@@ -1084,6 +1119,7 @@ static const struct {
     {"ctrl_reset_slow_sync_400ms", case_ctrl_reset_slow_sync_400ms},
     {"ctrl_reset_sync_never_comes", case_ctrl_reset_sync_never_comes},
     {"ctrl_reset_stop_after_window_resets_chip", case_ctrl_reset_stop_after_window_resets_chip},
+    {"ctrl_reset_sync_arrives_during_refusal", case_ctrl_reset_sync_arrives_during_refusal},
     {"ctrl_reset_stop_in_window", case_ctrl_reset_stop_in_window},
     {"ctrl_reset_stop_all_in_window", case_ctrl_reset_stop_all_in_window},
     {"ctrl_reset_direct_sets_restart", case_ctrl_reset_direct_sets_restart},

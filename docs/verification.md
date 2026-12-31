@@ -86,13 +86,13 @@ limits"). The host never hard-codes the value: it reads `max_conns` from HELLO_R
 Reminder: the hubs must be put into a safe state before the checks (wheels free, nothing connected to the motors) because
 motors may keep running after the link drops (G10).
 
-## H: shaper (virtual sets, firmware 0.4.3), optional hardware checks
+## H: shaper (virtual sets, firmware 0.4.4), optional hardware checks
 
 No result is required for the host tests; these steps need the real stick (and a sniffer such as the nRF sniffer for H3).
 
 | # | Precondition | Action | Expected result | Result |
 |---|--------------|--------|-----------------|--------|
-| H1 | Firmware 0.4.3 flashed | `bc2adv hello` | proto 1.3, `shaper_flags` 3, `max_virtual_sets` 16, `physical_sets` 5; `bc2adv tuning` lists the keys 4-8 (key 9, the bench hook, is not listed) | |
+| H1 | Firmware 0.4.4 flashed | `bc2adv hello` | proto 1.3, `shaper_flags` 3, `max_virtual_sets` 16, `physical_sets` 5; `bc2adv tuning` lists the keys 4-8 (key 9, the bench hook, is not listed) | |
 | H2 | H1 | `bc2adv shaper --sets 5 --seconds 10`, then `--sets 8`, then `--sets 16` | 5 sets: `shaper_slots` 0 and `shaper_state` 0 (direct). 8 and 16 sets: `shaper_state` 1, `shaper_slots` roughly `5 * 25 * seconds`, `shaper_completes` close to it, `shaper_slot_timeouts` 0, `shaper_gap_ms_max` below about 200 ms, `ble_errors` 0 | |
 | H3 | H2, sniffer | Sniff the 8 and 16 set runs | Every set is seen at least every 200 ms; changed data appears within one round and is repeated at least `MIN_SENDS` times; slots are about 40 ms | |
 | H4 | H2 | Run `shaper --sets 8`, press the button / kill the tool during the run | All lanes silent at once (sniffer), no set reappears; a new HELLO starts direct again (`shaper_state` 0) | |

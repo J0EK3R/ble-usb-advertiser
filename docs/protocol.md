@@ -806,7 +806,7 @@ Produced with `tools/bc2adv.py` and checked byte-exact by `test/host/test_tuning
 | Frame | Bytes |
 |-------|-------|
 | HELLO seq 28, proto 1.3, keep-alive 1000 | `B2 06 01 1C 01 03 E8 03 A6 1C` |
-| HELLO_RSP seq 28: proto 1.3, fw 0.4.3, 5 sets, 24/27, interval 32..16384, keep-alive 1000, id 24:0A:BC:11:22:33, GATT block `07 04 38 1F 04`, shaper block `03 10 05` (35 bytes) | `B2 25 81 1C 42 43 32 41 44 56 00 01 03 00 04 03 05 18 1B 20 00 00 40 E8 03 24 0A BC 11 22 33 07 04 38 1F 04 03 10 05 ED 73` |
+| HELLO_RSP seq 28: proto 1.3, fw 0.4.4, 5 sets, 24/27, interval 32..16384, keep-alive 1000, id 24:0A:BC:11:22:33, GATT block `07 04 38 1F 04`, shaper block `03 10 05` (35 bytes) | `B2 25 81 1C 42 43 32 41 44 56 00 01 03 00 04 04 05 18 1B 20 00 00 40 E8 03 24 0A BC 11 22 33 07 04 38 1F 04 03 10 05 E4 F6` |
 | SET_TUNING seq 29, SHAPER_MODE = 2 | `B2 07 22 1D 04 02 00 00 00 9A C8` |
 | SET_TUNING seq 30, MIN_SENDS = 5 | `B2 07 22 1E 06 05 00 00 00 D4 13` |
 | GET_TUNING seq 31, SHAPER_STATE | `B2 03 21 1F 08 AF 3C` |
@@ -880,6 +880,11 @@ any controller reset, and until the host has synced again (normally a few ms) th
   it is not retried by waiting: the core task also serves USB requests, stops and the keep-alive, so it never sleeps for the sync.
   The shaper keeps the set and asks again at its next round; the adapter wakes the core task when the sync is back. A reset
   that took part of a slot does not count against the set either.
+- *A sync that arrives while a start is refused (0.4.4).* The refusal first sees "not synced" and then decides between 0xFFFE and
+  0xFFFF. The host task can deliver the sync in between (another core, or preemption). 0.4.3 then looked at a finished reset,
+  found no window and answered 0xFFFF: one `ble_error` per rare coincidence (bench: 2 in about 55 resets with 8 sets or more).
+  Since 0.4.4 the state is read once under one lock; a sync that came back after a reset of ours answers 0xFFFE (the shaper asks
+  again). Not synced without a window (no reset of ours, or longer than 1 s) still answers 0xFFFF.
 - *Endless not-synced state.* If the sync has not come back after **1 s**, the window is over: starts now fail as "not synced"
   (rc 0xFFFF, visible as the last failure of GET_DIAG), count as `ble_errors` and in the lane breaker, sets are dropped after
   three failures like for any other error, and a stop of a lane then reports "may still advertise", which makes the core reset the

@@ -408,10 +408,33 @@ static bool reset_window_open(void)
     return open;
 }
 
-/** The rc a refused (not synced) start / update reports: RESETTING inside the reset window, NOT_READY otherwise. */
+/**
+ * Test seam for the interleaving tests (task 243): called where the host task may preempt the core task between
+ * "the sync was missing" (the caller's check) and the decision about the rc. A no-op in the firmware.
+ */
+#ifdef BC2_HOST_TEST
+void (*bc2_ble_host_test_race_hook)(void);
+#define RACE_POINT() do { if (bc2_ble_host_test_race_hook) bc2_ble_host_test_race_hook(); } while (0)
+#else
+#define RACE_POINT() do { } while (0)
+#endif
+
+/**
+ * The rc a refused (not synced) start / update reports: RESETTING inside the reset window, NOT_READY otherwise.
+ * The caller saw s_synced == false a moment ago, but on_sync() (host task, other core or higher priority) may have run
+ * since then. The state is therefore read once, under one lock: a sync that arrived in between means our reset just
+ * finished, so the answer is RESETTING (not an error, the caller retries) and never NOT_READY. A sync that is really
+ * missing (no reset of ours, or CTRL_SYNC_LIMIT_US over) still answers NOT_READY.
+ */
 static uint16_t not_synced_rc(void)
 {
-    return reset_window_open() ? RC_RESETTING : RC_NOT_READY;
+    RACE_POINT();
+    bool our_reset;
+    portENTER_CRITICAL(&s_mux);
+    our_reset = s_synced ? s_reset_seen
+                         : (s_resetting && (esp_timer_get_time() - s_reset_start_us) < CTRL_SYNC_LIMIT_US);
+    portEXIT_CRITICAL(&s_mux);
+    return our_reset ? RC_RESETTING : RC_NOT_READY;
 }
 
 /**
