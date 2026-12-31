@@ -577,6 +577,21 @@ void bc2_ble_set_wake(void (*cb)(void))
     s_wake = cb;
 }
 
+#ifdef BC2_HOST_TEST
+/** Host tests only: forget all adapter state, as a chip reset would (the adapter is plain statics). */
+void bc2_ble_host_test_reset(void)
+{
+    memset(s_inst, 0, sizeof(s_inst));
+    memset(s_fail, 0, sizeof(s_fail));
+    s_done = 0;
+    s_connections = 0;
+    s_fallback_updates = 0;
+    memset(&s_diag, 0, sizeof(s_diag));
+    s_diag.mbuf_free_min = -1;
+    s_synced = false;
+}
+#endif
+
 const bc2_ble_ops_t *bc2_ble_ops(void)
 {
     static const bc2_ble_ops_t ops = {
