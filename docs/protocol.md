@@ -313,9 +313,13 @@ AD data example for the SET_START above (flags bit set):
   enum values: Low 160 (100 ms), Medium 400 (250 ms), High 1600 (1 s). The receiver only sees new data
   once per interval, so `Min` gives the best responsiveness.
 - **TX power**: BC2 always uses `TxPowerLevel.Max` -> `127`.
-- **Payload layout**: send the Android layout (flags bit 0 set, raw data = encrypted RF payload from
-  `CryptTools.GetRfPayload` without the Windows 3 byte offset, see section 12) so the toys see the same
-  bytes as from an Android phone.
+- **Payload layout**: the host chooses `add_flags` per device kind (details and table in section 12).
+  `add_flags = 0`: AD structure only, the manufacturer data starts at PDU byte 12, exactly like a Linux kernel
+  advertiser; `add_flags = 1`: the stick prepends `02 01 06` and the data starts at PDU byte 15. The whitened
+  telegrams of MouldKing, JieStar, PowerBox and CaDA Rev1 are whitened for byte 12 (i.e. for "no flags") and are only
+  decoded by the hubs with `add_flags = 0` (hardware finding, tasks 237/234: with flags the hubs ignore the
+  telegram); CaDA Rev2 keeps `add_flags = 1`. `max_data_len_no_flags` (27) is therefore the limit used for those
+  kinds. A change of kind on a running set needs stop + start (the flags are fixed per start).
 - **Default PDU**: ADV_IND (flags bits 1-2 = 0), like Android's connectable + scannable legacy set. Which
   PDU type the toys accept is verified on hardware (docs/verification.md).
 - **Sets**: at most `max_sets` (5) sets run concurrently; several BC2 devices need several set ids.
@@ -337,14 +341,22 @@ Android platform services (the layout the stick reproduces):
 | CaDA V1 race car | 0xC200 | 16 bytes | 3 | **24** bytes (exactly 3+3+16+2, no padding) | `CaDAPlatformService` (24) |
 | CaDA V2 race car (Rev2 encoder) | 0xC200 | 16 bytes, sent unencrypted | - | **16** bytes | `ICaDAPlatformService.TryGetRfPayloadV2` |
 
-Result: the maximum is **24 raw bytes**, reached by MK/JieStar (padding) and CaDA V1 (exact). That is
-exactly `max_data_len_with_flags` (24), so every known device fits with the AD flags field enabled and the
-full legacy PDU is used (3 + 4 + 24 = 31 bytes). No device needs the 27 byte no-flags mode.
+Result: the maximum is **24 raw bytes**, reached by MK/JieStar (padding) and CaDA V1 (exact). A raw payload in
+the Android layout (<= 24 bytes) therefore fits both modes, but the whitening depends on the position of the data in
+the PDU, so the mode is part of the telegram and must be chosen per device kind:
 
-Windows (WinUI) services use `PayloadLength = 24 + 3` (26 for PowerBox): they prepend 3 dummy bytes so that
-the payload sits at the same offset as on Android, because the Windows publisher cannot add the flags
-field. That is 27 bytes, which would fit only with flags bit 0 cleared. The stick can add the flags field
-itself, so task 008 must **not** use the Windows 3 byte offset but send the Android layout (<= 24 bytes).
+| Kind | `add_flags` | Manufacturer data at PDU byte |
+|------|-------------|-------------------------------|
+| MouldKing (MK3, MK3.8, MK4, MK5, MK6) | 0 | 12 |
+| JieStar (SCM4, SCM8) | 0 | 12 |
+| PowerBox (A series, M battery) | 0 | 12 |
+| CaDA V1 race car | 0 | 12 |
+| CaDA V2 race car (Rev2 encoder) | 1 | 15 (`02 01 06` in front) |
+
+History: Windows (WinUI) services use `PayloadLength = 24 + 3` (26 for PowerBox): they prepend 3 dummy bytes
+because the Windows publisher cannot add the flags field itself, so WinUI has its own normaliser and effectively
+`flags = 1`. That layout is 27 bytes and is not what the stick sends: a host talking to the stick sends the
+Android layout (<= 24 bytes) and selects `add_flags` as in the table.
 The iOS services use 26 bytes (20 for PowerBox) for a different on-air layout; they are not relevant for
 the stick.
 
@@ -795,3 +807,4 @@ Notes for hosts (1.3):
   shaper already repeats waiting sets every `MAX_AGE_MS`.
 - Whether a given toy hub follows telegrams that arrive in 40 ms slots with a gap of 100-200 ms in between is a hardware
   question (it works with the bench hubs on Android and the Raspberry Pi); check `shaper_stop_late` and the slot gap counters.
+- `add_flags` rule: the host selects it per device kind (sections 11 and 12); whitened MouldKing, JieStar, PowerBox and CaDA Rev1 telegrams need `add_flags = 0`, CaDA Rev2 needs 1.
