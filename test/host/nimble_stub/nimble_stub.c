@@ -55,6 +55,7 @@ static struct {
     int fail_rc[NSTUB_FN_COUNT];
     int poison_lane, poison_rc;
     int chip_resets;
+    bool terminate_during_stop;
 } g;
 
 struct ble_hs_cfg_s ble_hs_cfg;
@@ -110,6 +111,8 @@ void nstub_poison_lane(int lane, int rc)
     g.poison_lane = lane;
     g.poison_rc = rc;
 }
+
+void nstub_terminate_during_stop(bool on) { g.terminate_during_stop = on; }
 
 void nstub_chip_reset(void)
 {
@@ -333,6 +336,9 @@ int ble_gap_ext_adv_stop(uint8_t instance)
     }
     if (injected(NSTUB_FN_STOP, &rc)) {
         return rc;
+    }
+    if (g.terminate_during_stop && g.inst[instance].ctrl_on && g.inst[instance].ms_left > 0) {
+        controller_terminated(instance);                 /* the run ends while the stop request is in flight */
     }
     g.inst[instance].ctrl_on = false;
     g.inst[instance].ms_left = -1;

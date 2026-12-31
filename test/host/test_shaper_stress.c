@@ -250,6 +250,33 @@ static int case_h1_stale_event_after_stop(void)
 }
 
 /**
+ * H1c: a run terminates while op_stop() is in the middle of stopping its lane. The completion is queued behind
+ * the guard marker if the marker was posted BEFORE the stop, and is then taken for the completion of the next
+ * run on that lane (the marker has to be posted after stop / remove).
+ */
+static int case_h1_termination_during_stop(void)
+{
+    rig_init(8);
+    g_rig.tuning.shaper_mode = 2;
+    nstub_set_event_delay(15, 15);
+    for (int round = 0; round < 40; round++) {
+        CHECK(start_many(8) == 0);
+        rig_run(60);
+        nstub_terminate_during_stop(true);
+        bc2_shaper_stop_all(&g_rig.sh);
+        nstub_terminate_during_stop(false);
+        CHECK(start_many(8) == 0);
+        for (int t = 0; t < 120; t++) {
+            rig_run(1);
+            CHECK(check_invariants() == 0);
+        }
+        bc2_shaper_stop_all(&g_rig.sh);
+        rig_run(60);
+    }
+    return 0;
+}
+
+/**
  * A ghost instance (an instance that transmits although the shaper believes its lane idle) must not poison the
  * lane: the next full start of that lane heals it (stop + remove + configure) instead of failing with EBUSY.
  */
@@ -405,6 +432,7 @@ static const struct {
     {"baseline", case_baseline},
     {"h1_update_fallback_race", case_h1_update_fallback_race},
     {"h1_stale_event_after_stop", case_h1_stale_event_after_stop},
+    {"h1_termination_during_stop", case_h1_termination_during_stop},
     {"h4_ghost_instance_heals", case_h4_ghost_instance_heals},
     {"breaker_poisoned_lane", case_breaker_poisoned_lane},
     {"diag_names_the_failure", case_diag_names_the_failure},

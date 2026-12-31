@@ -51,7 +51,7 @@ target_include_directories(bc2_stress_tests PRIVATE
 target_compile_definitions(bc2_stress_tests PRIVATE BC2_HOST_TEST=1)
 target_link_libraries(bc2_stress_tests PRIVATE bc2_core)
 target_compile_options(bc2_stress_tests PRIVATE -Wall -Wextra -Werror)
-foreach(case baseline h1_update_fallback_race h1_stale_event_after_stop h4_ghost_instance_heals
+foreach(case baseline h1_update_fallback_race h1_stale_event_after_stop h1_termination_during_stop h4_ghost_instance_heals
              breaker_poisoned_lane diag_names_the_failure random)
     add_test(NAME stress_${case} COMMAND bc2_stress_tests ${case})
 endforeach()

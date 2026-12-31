@@ -43,6 +43,9 @@ void nstub_fail_next(nstub_fn_t fn, int count, int rc);
 /** start() on @p lane fails with @p rc until the next nstub_chip_reset() (-1 = no lane). */
 void nstub_poison_lane(int lane, int rc);
 
+/** While set, every stop() of a running instance also lets its run terminate (the event is queued) just before it disables it. */
+void nstub_terminate_during_stop(bool on);
+
 /** The chip resets: instances, queued events and faults are gone (what the circuit breaker is for). */
 void nstub_chip_reset(void);
 
