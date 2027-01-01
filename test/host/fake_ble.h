@@ -109,13 +109,19 @@ typedef struct {
     uint8_t seq;
 } fake_env_t;
 
-/** Initialise the environment (ready BLE, 5 sets, GATT adapter with 4 connections) and the core. */
+/**
+ * Initialise the environment (ready BLE, 5 sets, GATT adapter with 4 connections) and the core.
+ *
+ * The option fields (feedback, has_diag, has_bench, bench_result, breaker_ops, diag) are read from @p env before
+ * it is reset, so @p env MUST be zero-initialised at its definition (@c fake_env_t env = {0};) and the tests
+ * then set the options they want. An uninitialised stack variable would feed garbage into these options.
+ */
 void fake_init(fake_env_t *env);
 
-/** Same, with @p max_conns connections announced by the GATT adapter. */
+/** Same, with @p max_conns connections announced by the GATT adapter (@p env must be zero-initialised). */
 void fake_init_conns(fake_env_t *env, uint8_t max_conns);
 
-/** Same, but the core is built without a GATT adapter. */
+/** Same, but the core is built without a GATT adapter (@p env must be zero-initialised). */
 void fake_init_no_gatt(fake_env_t *env);
 
 /** Simulate the ADV_COMPLETE of a slot on @p lane (queued for take_done(); delivered at the next tick). */

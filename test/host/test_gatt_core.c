@@ -92,7 +92,7 @@ static void send_failsafe(fake_env_t *env, uint8_t id, uint8_t slot, uint16_t ha
 static void test_hello_capabilities(void)
 {
     for (size_t i = 0; i < sizeof(MAXES); i++) {
-        fake_env_t env;
+        fake_env_t env = {0};
         bc2_frame_t fr;
         fake_init_conns(&env, MAXES[i]);
         fake_hello(&env, 1000);
@@ -107,7 +107,7 @@ static void test_hello_capabilities(void)
         ASSERT_EQ(31, fr.payload[30]);
         ASSERT_EQ(4, fr.payload[31]);
     }
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init_conns(&env, 40);                             /* adapter claims more than the protocol allows */
     fake_hello(&env, 1000);
@@ -118,7 +118,7 @@ static void test_hello_capabilities(void)
 /** A core built without GATT announces nothing and answers the GATT requests NOT_SUPPORTED. */
 static void test_no_gatt_build(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init_no_gatt(&env);
     fake_hello(&env, 1000);
@@ -139,7 +139,7 @@ static void test_no_gatt_build(void)
 /** Without a session every GATT request answers NO_SESSION, before any parameter check. */
 static void test_gatt_needs_session(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     for (uint8_t t = BC2_MSG_SCAN_START; t <= BC2_MSG_SET_FAILSAFE; t++) {
         fake_send(&env, t, NULL, 0);
@@ -153,7 +153,7 @@ static void test_gatt_needs_session(void)
 /** Wrong payload lengths are BAD_LENGTH for every request (check order: length first). */
 static void test_gatt_bad_length(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     const uint8_t junk[3] = {0, 0, 0};
@@ -172,7 +172,7 @@ static void test_gatt_bad_length(void)
 
 static void test_scan_start_stop_and_reports(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -216,7 +216,7 @@ static void test_scan_start_stop_and_reports(void)
 
 static void test_scan_errors(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     const uint8_t bad[7] = {0x04, 0, 0, 0, 0, 0, 0};       /* reserved flag bit */
@@ -236,7 +236,7 @@ static void test_scan_errors(void)
 /** The adapter reports a scan that stopped by itself. */
 static void test_scan_stopped_by_adapter(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -259,7 +259,7 @@ static void test_scan_stopped_by_adapter(void)
 
 static void test_connect_flow(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -298,7 +298,7 @@ static void test_connect_flow(void)
 /** MTU exchange failed on the adapter side: the link is still reported, with the default MTU 23. */
 static void test_connect_with_default_mtu(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -320,7 +320,7 @@ static void test_connect_with_default_mtu(void)
 static void test_connect_limit(void)
 {
     for (size_t k = 0; k < sizeof(MAXES); k++) {
-        fake_env_t env;
+        fake_env_t env = {0};
         fake_init_conns(&env, MAXES[k]);
         open_session(&env);
         for (uint8_t i = 0; i < MAXES[k]; i++) {
@@ -338,7 +338,7 @@ static void test_connect_limit(void)
 
 static void test_connect_errors(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     send_connect(&env, 16, 1, 0, 0);                       /* conn_id out of range */
@@ -355,7 +355,7 @@ static void test_connect_errors(void)
 /** The adapter refuses to start an attempt: EVT_DISCONNECTED (phase 0, reason 0xF3), slot freed. */
 static void test_connect_adapter_error(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -374,7 +374,7 @@ static void test_connect_adapter_error(void)
 /** One initiator: the second CONNECT waits until the first attempt has ended. */
 static void test_connect_serialised(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     send_connect(&env, 0, 1, 0, 0);
@@ -394,7 +394,7 @@ static void test_connect_serialised(void)
 /** A background connect yields after the 3 s slice when another one waits (round robin). */
 static void test_connect_background_slice(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     send_connect(&env, 0, 1, BC2_CONNECT_FLAG_BACKGROUND, 0);   /* the DUPLO that is not switched on yet */
@@ -418,7 +418,7 @@ static void test_connect_background_slice(void)
 /** Without waiting competitors the attempt is never cancelled. */
 static void test_connect_no_slice_when_alone(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     send_connect(&env, 0, 1, BC2_CONNECT_FLAG_BACKGROUND, 0);
@@ -429,7 +429,7 @@ static void test_connect_no_slice_when_alone(void)
 /** Timeout of a waiting request and of a running attempt: EVT_DISCONNECTED phase 0, reason 0xF0. */
 static void test_connect_timeout(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -455,7 +455,7 @@ static void test_connect_timeout(void)
 /** A failed attempt is retried after 200 ms until the deadline, then the host hears 0xF0. */
 static void test_connect_retry_until_deadline(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -476,7 +476,7 @@ static void test_connect_retry_until_deadline(void)
 /** The attempt does not answer to the cancel request: the guard timer ends it. */
 static void test_connect_cancel_guard(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -497,7 +497,7 @@ static void test_connect_cancel_guard(void)
 
 static void test_disconnect_variants(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -543,7 +543,7 @@ static void test_disconnect_variants(void)
 /** A link that nobody asked for (cancel lost the race, stale attempt) is terminated, never kept. */
 static void test_orphan_and_raced_links(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -570,7 +570,7 @@ static void test_orphan_and_raced_links(void)
 /** Link lost while connecting (e.g. during the MTU exchange) counts as a failed attempt. */
 static void test_link_down_during_attempt(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     send_connect(&env, 0, 1, 0, 10000);
@@ -598,7 +598,7 @@ static void push_char(fake_env_t *env, uint8_t id, uint16_t value, uint16_t cccd
 
 static void test_discovery(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -635,7 +635,7 @@ static void test_discovery(void)
 
 static void test_discovery_errors(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -664,7 +664,7 @@ static void test_discovery_errors(void)
 /** The 5 s discovery timeout restarts with every event; silence ends it with TIMEOUT and a dropped link. */
 static void test_discovery_timeout(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -692,7 +692,7 @@ static void test_discovery_timeout(void)
 
 static void test_read(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -722,7 +722,7 @@ static void test_read(void)
 /** ATT errors travel as ACK extra, adapter BUSY and BLE errors are passed on. */
 static void test_procedure_errors(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -755,7 +755,7 @@ static void test_procedure_errors(void)
 /** WRITE with response is ACKed after the ATT response; WRITE_CMD is always allowed and ACKs at once. */
 static void test_write_deferred_ack(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -784,7 +784,7 @@ static void test_write_deferred_ack(void)
 /** WRITE_CMD: BUSY when the controller has no buffer; errors are not procedures. */
 static void test_write_cmd_busy(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     make_connected(&env, 0, 64);
@@ -802,7 +802,7 @@ static void test_write_cmd_busy(void)
 /** The largest value (56 bytes) goes through when the MTU allows it (BuWizz 3 needs 38+3). */
 static void test_write_sizes(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     make_connected(&env, 0, 64);
@@ -819,7 +819,7 @@ static void test_write_sizes(void)
 /** Procedure without answer: TIMEOUT ACK after 5 s, failsafe + terminate, reason 0xF3. */
 static void test_procedure_timeout(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -851,7 +851,7 @@ static void test_procedure_timeout(void)
 /** A request pending while the link is lost is answered DISCONNECTED. */
 static void test_pending_on_link_loss(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -872,7 +872,7 @@ static void test_pending_on_link_loss(void)
  */
 static void test_subscribe_ack_before_notify(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -899,7 +899,7 @@ static void test_subscribe_ack_before_notify(void)
 /** Notifications of links that are not connected are ignored. */
 static void test_notify_for_unknown_link(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     const uint8_t n[1] = {1};
@@ -911,7 +911,7 @@ static void test_notify_for_unknown_link(void)
 /** A refused droppable frame is counted, reported once per second and in GATT_STATUS_RSP. */
 static void test_drop_counters(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -948,7 +948,7 @@ static void test_drop_counters(void)
 /** GATT_STATUS_RSP carries the heap figures of the adapter. */
 static void test_status_heap(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -965,7 +965,7 @@ static void test_status_heap(void)
 
 static void test_failsafe_request(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     const uint8_t d[4] = {1, 2, 3, 4};
@@ -984,7 +984,7 @@ static void test_failsafe_request(void)
 /** WeDo 2.0 needs two stop writes: both run in slot order before the terminate, cleared slots do not. */
 static void test_failsafe_order_on_keepalive_timeout(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     fake_hello(&env, 1000);
     make_connected(&env, 0, 64);
@@ -1009,7 +1009,7 @@ static void test_failsafe_order_on_keepalive_timeout(void)
 /** A normal DISCONNECT does not run the failsafe (the host does its own cleanup). */
 static void test_no_failsafe_on_disconnect(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     make_connected(&env, 0, 64);
@@ -1023,7 +1023,7 @@ static void test_no_failsafe_on_disconnect(void)
 /** Failsafe settings die with the link: a reconnect starts without them. */
 static void test_failsafe_cleared_with_link(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     make_connected(&env, 0, 64);
@@ -1041,7 +1041,7 @@ static void test_failsafe_cleared_with_link(void)
 /** A controller that refuses the failsafe write (BUSY) is retried; after 200 ms the link is dropped anyway. */
 static void test_failsafe_busy_retry(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     make_connected(&env, 0, 64);
@@ -1062,7 +1062,7 @@ static void test_failsafe_busy_retry(void)
 
 static void test_failsafe_busy_gives_up(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     make_connected(&env, 0, 64);
@@ -1081,7 +1081,7 @@ static void test_failsafe_busy_gives_up(void)
 /** Keep-alive timeout: waiting and running connects end, links are terminated, the scan stops, then EVT_TIMEOUT. */
 static void test_keepalive_timeout_stops_everything(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     fake_hello(&env, 1000);
     make_connected(&env, 0, 64);
@@ -1132,7 +1132,7 @@ static void test_keepalive_timeout_stops_everything(void)
 /** Button: links, attempts and the scan stop, the session stays, new connections work afterwards. */
 static void test_button_stops_links_keeps_session(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     open_session(&env);
@@ -1157,7 +1157,7 @@ static void test_button_stops_links_keeps_session(void)
 /** An accepted HELLO restarts the session: old links go, their ids stay busy until the link is down. */
 static void test_hello_drops_links(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     make_connected(&env, 0, 64);
@@ -1186,7 +1186,7 @@ static void test_hello_drops_links(void)
 /** A safety stop during a connect attempt also terminates the slot, so a link in the MTU wait cannot survive. */
 static void test_safety_stop_terminates_attempt_slot(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     fake_hello(&env, 1000);
     send_connect(&env, 1, 0x11, BC2_CONNECT_FLAG_BACKGROUND, 0);   /* running attempt (adapter may be in MTU wait) */
@@ -1201,7 +1201,7 @@ static void test_safety_stop_terminates_attempt_slot(void)
 /** A link that survives the terminate request: terminated again after 1 s, the chip is reset after 2 s. */
 static void test_surviving_link_hard_reset(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     fake_hello(&env, 1000);
     make_connected(&env, 0, 64);
@@ -1222,7 +1222,7 @@ static void test_surviving_link_hard_reset(void)
 /** The terminate request is repeated every 500 ms while the link stays up. */
 static void test_terminate_repeats(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     make_connected(&env, 0, 64);
@@ -1242,7 +1242,7 @@ static void test_terminate_repeats(void)
 /** A lost state event in the adapter means the link table is unreliable: drop everything. */
 static void test_state_lost_safety_stop(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     make_connected(&env, 0, 64);
@@ -1254,7 +1254,7 @@ static void test_state_lost_safety_stop(void)
 /** HELLO of a 1.1 host (minor 1) and of a 1.0 host (minor 0) are both accepted. */
 static void test_hello_minor_versions(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     const uint8_t v11[4] = {1, 1, 0xE8, 0x03}, v10[4] = {1, 0, 0xE8, 0x03};
@@ -1269,7 +1269,7 @@ static void test_hello_minor_versions(void)
 /** The session state of GATT does not leak into the next HELLO (counters restart). */
 static void test_hello_resets_counters(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     open_session(&env);
     env.gstats.dropped_scan = 5;

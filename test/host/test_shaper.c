@@ -128,7 +128,7 @@ static uint32_t u32_at(const bc2_frame_t *fr, unsigned off)
 /** With 1..5 sets every adapter call is the pre-1.3 call: lane == id, unlimited, no reuse, no completion use. */
 static void test_direct_identity(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 5);
     for (uint8_t id = 0; id < 5; id++) {
         start_set(&env, id);
@@ -166,7 +166,7 @@ static void test_direct_identity(void)
 /** The 6th set switches to shaped mode: 5 lanes stopped once, 5 slots, 6th set follows after a completion. */
 static void test_enter_shaped(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 5);
     for (uint8_t id = 0; id < 5; id++) {
         start_set(&env, id);
@@ -197,7 +197,7 @@ static void test_enter_shaped(void)
 /** All 16 virtual sets are accepted by a 1.3 host and served round robin. */
 static void test_round_robin_16_sets(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 5);
     for (uint8_t id = 0; id < 16; id++) {
         start_set(&env, id);
@@ -242,7 +242,7 @@ static void test_round_robin_16_sets(void)
 /** One lane, always shaped: changed data is served before idle sets. */
 static void test_changed_set_goes_first(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 1);
     tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
     for (uint8_t id = 0; id < 6; id++) {
@@ -270,7 +270,7 @@ static void test_changed_set_goes_first(void)
 /** A pending stop is served before sets that are only hot. */
 static void test_pending_stop_goes_first(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 1);
     tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
     for (uint8_t id = 0; id < 4; id++) {
@@ -317,7 +317,7 @@ static int set_on_lane(const fake_env_t *env)
 static void test_age_promotion(void)
 {
     for (int aged = 0; aged < 2; aged++) {
-        fake_env_t env;
+        fake_env_t env = {0};
         setup(&env, 1);
         tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
         tuning_set(&env, BC2_TUNE_MAX_AGE_MS, aged ? 400 : 5000);
@@ -344,7 +344,7 @@ static void test_age_promotion(void)
 /** A deferred stop needs MIN_SENDS confirmed events: with 2 events per slot that is two slots. */
 static void test_credit_counts_only_confirmed_slots(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 1);
     tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
     start_set(&env, 0);
@@ -373,7 +373,7 @@ static void test_credit_counts_only_confirmed_slots(void)
 /** MIN_SENDS and SLOT_EVENTS are tunable. */
 static void test_tuned_credit(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 1);
     tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
     tuning_set(&env, BC2_TUNE_SLOT_EVENTS, 1);
@@ -399,7 +399,7 @@ static void test_tuned_credit(void)
 /** A slot without completion is stopped by the shaper and gives no credit. */
 static void test_slot_deadline(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 1);
     tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
     start_set(&env, 0);
@@ -420,7 +420,7 @@ static void test_slot_deadline(void)
 /** A stop that never collects its credit is dropped after STOP_FLUSH_MAX_MS and counted. */
 static void test_stop_flush_limit(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 1);
     tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
     start_set(&env, 0);
@@ -438,7 +438,7 @@ static void test_stop_flush_limit(void)
 /** SET_START on an id that still flushes its stop replaces the entry (the host view says: not running). */
 static void test_start_replaces_pending_stop(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 1);
     tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
     start_set(&env, 3);
@@ -480,7 +480,7 @@ static bool silent(const fake_env_t *env)
 /** STOP_ALL silences every configured lane at once and nothing starts afterwards. */
 static void test_stop_all_while_shaped(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     shaped_eight(&env);
     fake_send(&env, BC2_MSG_STOP_ALL, NULL, 0);
     ASSERT_EQ(BC2_OK, last_status(&env));
@@ -495,7 +495,7 @@ static void test_stop_all_while_shaped(void)
 /** Keep-alive timeout silences a shaped stick without any request. */
 static void test_keepalive_while_shaped(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 5);
     fake_hello_minor(&env, 3, 300);
     for (uint8_t id = 0; id < 8; id++) {
@@ -513,7 +513,7 @@ static void test_keepalive_while_shaped(void)
 /** The button stops everything like STOP_ALL, the session stays. */
 static void test_button_while_shaped(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     shaped_eight(&env);
     bc2_core_on_button(&env.core, env.now_ms);
     ASSERT_EQ(5, fake_count_calls(&env, CALL_STOP));
@@ -524,7 +524,7 @@ static void test_button_while_shaped(void)
 /** HELLO restarts in direct mode and forgets everything (pending stops included). */
 static void test_hello_while_shaped(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     shaped_eight(&env);
     fake_hello_minor(&env, 3, 10000);
     ASSERT_EQ(5, fake_count_calls(&env, CALL_STOP));
@@ -540,7 +540,7 @@ static void test_hello_while_shaped(void)
 /** A stop that fails twice resets the chip, also when the lanes are shared. */
 static void test_failing_stop_resets(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     shaped_eight(&env);
     env.stop_failures = 2;
     fake_send(&env, BC2_MSG_STOP_ALL, NULL, 0);
@@ -555,7 +555,7 @@ static void test_failing_stop_resets(void)
 /** With few enough sets the shaper returns to direct mode (after the hold time) with unlimited starts. */
 static void test_leave_shaped_mode(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 5);
     for (uint8_t id = 0; id < 7; id++) {
         start_set(&env, id);
@@ -585,7 +585,7 @@ static void test_leave_shaped_mode(void)
 /** Starting and stopping a 6th set every 100 ms does not flap between the modes. */
 static void test_no_flapping(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 5);
     for (uint8_t id = 0; id < 6; id++) {
         start_set(&env, id);
@@ -608,7 +608,7 @@ static void test_no_flapping(void)
 /** A set whose slot start keeps failing is dropped with EVT_SET_STOPPED, the others keep running. */
 static void test_failing_set_is_dropped(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 2);
     tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
     start_set(&env, 0);
@@ -635,7 +635,7 @@ static void test_failing_set_is_dropped(void)
 /** In direct mode an adapter failure of a lane is reported with the virtual set id bound to it. */
 static void test_direct_failure_reports_virtual_id(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 5);
     start_set(&env, 0);
     start_set(&env, 1);
@@ -654,7 +654,7 @@ static void test_direct_failure_reports_virtual_id(void)
 /** A start that only waits for the adapter's controller reset (rc BC2_RC_RESETTING) is no error: nothing counted, no set dropped. */
 static void test_deferred_start_is_no_error(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 2);
     tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
     start_set(&env, 0);
@@ -676,7 +676,7 @@ static void test_deferred_start_is_no_error(void)
 /** Failed starts on every lane without a success in between reset the chip, although no single lane reaches its limit. */
 static void test_global_failure_streak_resets_chip(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 5);
     tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
     for (uint8_t id = 0; id < 8; id++) {
@@ -696,7 +696,7 @@ static void test_global_failure_streak_resets_chip(void)
  */
 static void test_ctrl_reset_failure_restarts_direct_set(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 5);
     start_set(&env, 0);
     start_set(&env, 1);
@@ -716,7 +716,7 @@ static void test_ctrl_reset_failure_restarts_direct_set(void)
 static void test_protocol_gating(void)
 {
     for (uint8_t minor = 0; minor <= 3; minor++) {
-        fake_env_t env;
+        fake_env_t env = {0};
         memset(&env, 0, sizeof(env));
         env.feedback = true;
         fake_init(&env);
@@ -743,7 +743,7 @@ static void test_protocol_gating(void)
 /** Without feedback support the HELLO flag says so and the shaper still serves all sets (time sliced). */
 static void test_no_feedback_flag(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     memset(&env, 0, sizeof(env));
     fake_init(&env);
     fake_hello_minor(&env, 3, 1000);
@@ -755,7 +755,7 @@ static void test_no_feedback_flag(void)
 /** Tuning keys 4..8: ranges, defaults, read-only state. */
 static void test_shaper_tuning_keys(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 5);
     ASSERT_EQ(1, tuning_get(&env, BC2_TUNE_SHAPER_MODE));
     ASSERT_EQ(2, tuning_get(&env, BC2_TUNE_SLOT_EVENTS));
@@ -788,7 +788,7 @@ static void test_shaper_tuning_keys(void)
 /** Shaper mode 0 refuses a set without a free lane instead of shaping. */
 static void test_shaper_off(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 5);
     ASSERT_EQ(BC2_OK, tuning_set(&env, BC2_TUNE_SHAPER_MODE, 0));
     for (uint8_t id = 0; id < 5; id++) {
@@ -803,7 +803,7 @@ static void test_shaper_off(void)
 /** Slots reuse the configuration of a lane when the profile is unchanged. */
 static void test_slots_reuse_configuration(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     setup(&env, 1);
     tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
     start_set(&env, 0);
@@ -825,7 +825,7 @@ static void test_slots_reuse_configuration(void)
  */
 static void test_breaker_reset_loop_guard(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     memset(&env, 0, sizeof(env));
     env.feedback = true;
     env.breaker_ops = true;
@@ -855,7 +855,7 @@ static void test_breaker_reset_loop_guard(void)
 /** Without persistent counter support (breaker_resets == NULL) the breaker resets without limit and never suspends. */
 static void test_breaker_without_rtc_counter_is_unlimited(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     memset(&env, 0, sizeof(env));
     env.feedback = true;
     fake_init(&env);

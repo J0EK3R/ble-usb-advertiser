@@ -103,7 +103,7 @@ static bool out_is(const fake_env_t *env, const uint8_t *wire, size_t len)
 /** Protocol 1.3 golden vectors: decoded, encoded and answered byte-exactly by the core. */
 static void test_golden_13(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     memset(&env, 0, sizeof(env));
     env.feedback = true;                                    /* send feedback offered: shaper_flags = 3 */
     fake_init(&env);
@@ -181,7 +181,7 @@ static void test_tuning_golden(void)
 /** Wrong payload lengths and out of range values. */
 static void test_tuning_validation(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     fake_hello(&env, 1000);
@@ -212,7 +212,7 @@ static void test_tuning_validation(void)
  */
 static void test_bench_ctrl_reset_key(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     memset(&env, 0, sizeof(env));
     env.has_bench = true;
     env.bench_result = true;
@@ -241,7 +241,7 @@ static void test_bench_ctrl_reset_key(void)
 /** Without the hook (a build or adapter that has none) the key does not exist: BAD_PARAM like any unknown key. */
 static void test_bench_ctrl_reset_key_absent(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     memset(&env, 0, sizeof(env));
     fake_init(&env);
     fake_hello(&env, 1000);
@@ -252,7 +252,7 @@ static void test_bench_ctrl_reset_key_absent(void)
 /** The new requests need a session like all others. */
 static void test_tuning_needs_session(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     const uint8_t zero = 0;
     fake_init(&env);
@@ -265,7 +265,7 @@ static void test_tuning_needs_session(void)
 /** Tuning values reach the adapter, HELLO restores the defaults. */
 static void test_tuning_reaches_adapter_and_hello_resets(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     fake_hello(&env, 1000);
     ASSERT_EQ(BC2_OK, set_tuning(&env, BC2_TUNE_CHAN_MAP, 6));
@@ -287,7 +287,7 @@ static void test_tuning_reaches_adapter_and_hello_resets(void)
 /** Update mode 1 stops and starts the set again with the new data instead of changing it in place. */
 static void test_update_mode_restart(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     const uint8_t update[] = {0, 0xF0, 0xFF, 2, 9, 9};
     fake_init(&env);
@@ -321,7 +321,7 @@ static void test_update_mode_restart(void)
 /** Counters: starts, updates with the processing times, errors, reset on request and by HELLO. */
 static void test_stats(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     const uint8_t update[] = {0, 0xF0, 0xFF, 2, 9, 9};
     const uint8_t keep = 0;
@@ -360,7 +360,7 @@ static void test_stats(void)
 /** Corrupt frames are counted beyond the 16 bit counter of PONG, and HELLO zeroes the counters. */
 static void test_stats_parse_errors_and_hello(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     const uint8_t bad[] = {0xB2, 0x02, 0x02, 0x01, 0x00, 0x00};     /* wrong CRC */
     const uint8_t keep = 0;
