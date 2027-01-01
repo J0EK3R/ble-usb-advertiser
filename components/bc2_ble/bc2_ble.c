@@ -199,9 +199,11 @@ static struct ble_gap_ext_adv_params make_params(const bc2_set_params_t *p)
     params.legacy_pdu = 1;                                   /* 31 byte legacy PDU, no AUX channels */
     params.connectable = (pdu == BC2_PDU_ADV_IND);
     params.scannable = (pdu == BC2_PDU_ADV_IND || pdu == BC2_PDU_ADV_SCAN_IND);
-    params.itvl_min = p->interval;                           /* 0.625 ms units, min == max: no jitter band */
-    params.itvl_max = p->interval;
-    params.channel_map = 0x07;                               /* channels 37, 38 and 39 */
+    params.itvl_min = p->interval;                           /* 0.625 ms units */
+    /* spread 0 (default) = min == max: no jitter band; the tuning key INTERVAL_SPREAD widens it */
+    const uint32_t itvl_max = (uint32_t)p->interval + p->interval_spread;
+    params.itvl_max = itvl_max > BC2_MAX_INTERVAL ? BC2_MAX_INTERVAL : (uint16_t)itvl_max;
+    params.channel_map = p->chan_map == 0 ? 0x07 : p->chan_map;   /* default: channels 37, 38 and 39 */
     params.own_addr_type = BLE_OWN_ADDR_RANDOM;
     params.primary_phy = BLE_HCI_LE_PHY_1M;
     params.secondary_phy = BLE_HCI_LE_PHY_1M;                /* unused for legacy, must still be valid */
