@@ -24,7 +24,7 @@ extern "C" {
 #define BC2_PROTO_MINOR 3      /**< Additive protocol changes bump this (1.1 = GATT central, docs/protocol.md 13+; 1.2 = statistics and tuning, section 20; 1.3 = virtual sets / shaper, sections 23-26). */
 #define BC2_FW_MAJOR 0         /**< Firmware version reported in HELLO_RSP. */
 #define BC2_FW_MINOR 4
-#define BC2_FW_PATCH 0
+#define BC2_FW_PATCH 2
 
 /* ------------------------------------------------------------------------- */
 /* Framing constants                                                          */
@@ -89,11 +89,13 @@ typedef enum {
     BC2_MSG_GET_STATS = 0x20,         /**< protocol 1.2: read (and optionally reset) the counters */
     BC2_MSG_GET_TUNING = 0x21,        /**< protocol 1.2: read one tuning value */
     BC2_MSG_SET_TUNING = 0x22,        /**< protocol 1.2: change one tuning value */
+    BC2_MSG_GET_DIAG = 0x23,          /**< 1.3 additive (fw 0.4.1): read the BLE adapter diagnostics */
     BC2_MSG_ACK = 0x80,
     BC2_MSG_HELLO_RSP = 0x81,
     BC2_MSG_PONG = 0x82,
     BC2_MSG_SET_STATUS_RSP = 0x83,
     BC2_MSG_STATS_RSP = 0xA2,         /**< protocol 1.2: answer to GET_STATS */
+    BC2_MSG_DIAG_RSP = 0xA3,          /**< 1.3 additive (fw 0.4.1): answer to GET_DIAG */
     BC2_MSG_EVT_SET_STOPPED = 0xE0,
     BC2_MSG_EVT_BUTTON = 0xE1,
     BC2_MSG_EVT_TIMEOUT = 0xE2
@@ -106,7 +108,7 @@ typedef enum {
  */
 #define BC2_RESERVED_GATT_REQ_FIRST 0x3Bu   /**< host->device, still reserved (0x30-0x3A are used). */
 #define BC2_RESERVED_GATT_REQ_LAST 0x4Fu
-#define BC2_RESERVED_GATT_RSP_FIRST 0xA3u   /**< device->host responses, still reserved (0xA0-0xA2 used). */
+#define BC2_RESERVED_GATT_RSP_FIRST 0xA4u   /**< device->host responses, still reserved (0xA0-0xA3 used). */
 #define BC2_RESERVED_GATT_RSP_LAST 0xBFu
 #define BC2_RESERVED_GATT_EVT_FIRST 0xC9u   /**< device->host events, still reserved (0xC0-0xC8 used). */
 #define BC2_RESERVED_GATT_EVT_LAST 0xDFu
@@ -376,6 +378,59 @@ typedef struct {
     uint32_t shaper_gap_ms_max;     /**< longest wait of a running set between two slots (shaped mode only) */
     uint32_t shaper_stop_late;      /**< pending stops dropped after BC2_SHAPER_STOP_FLUSH_MAX_MS without full credit */
 } bc2_stats_t;
+
+/** Number of lanes the diagnostics keep a failure counter for (the protocol maximum of virtual sets). */
+#define BC2_DIAG_LANES 16u
+/** Payload length of DIAG_RSP. */
+#define BC2_DIAG_RSP_LEN 60u
+
+/** Adapter operation that failed, as reported in the diagnostics (0 = none). */
+typedef enum {
+    BC2_DIAG_OP_NONE = 0,
+    BC2_DIAG_OP_CONFIGURE = 1,        /**< ble_gap_ext_adv_configure */
+    BC2_DIAG_OP_SET_ADDR = 2,         /**< ble_gap_ext_adv_set_addr */
+    BC2_DIAG_OP_SET_DATA = 3,         /**< ble_gap_ext_adv_set_data while starting */
+    BC2_DIAG_OP_RSP_SET_DATA = 4,     /**< ble_gap_ext_adv_rsp_set_data */
+    BC2_DIAG_OP_START = 5,            /**< ble_gap_ext_adv_start */
+    BC2_DIAG_OP_STOP = 6,             /**< ble_gap_ext_adv_stop */
+    BC2_DIAG_OP_REMOVE = 7,           /**< ble_gap_ext_adv_remove */
+    BC2_DIAG_OP_UPDATE_SET_DATA = 8,  /**< ble_gap_ext_adv_set_data of an in-place update */
+    BC2_DIAG_OP_UPDATE_FALLBACK = 9,  /**< stop / set_data / start of the update fallback */
+    BC2_DIAG_OP_RESTART = 10          /**< restart after an ended connectable advertisement */
+} bc2_diag_op_t;
+
+/** One entry of the "most frequent failures" list: operation, NimBLE return code and how often. */
+typedef struct {
+    uint8_t op;                     /**< bc2_diag_op_t */
+    uint16_t rc;                    /**< NimBLE return code (low 16 bit) */
+    uint16_t count;                 /**< occurrences (saturating) */
+} bc2_diag_rc_t;
+
+/** Content of DIAG_RSP: what the BLE adapter (and the shaper) observed failing. Counters since power-up. */
+typedef struct {
+    uint8_t last_op;                /**< operation of the last failed adapter call */
+    uint8_t last_lane;              /**< lane of that call */
+    uint16_t last_rc;               /**< return code of that call */
+    bc2_diag_rc_t top[3];           /**< the three most frequent (operation, rc) pairs, count 0 = unused */
+    uint16_t stale_events;          /**< ADV_COMPLETE events that did not belong to the current slot (ignored) */
+    uint16_t heals;                 /**< starts that succeeded only after the adapter stopped / removed a stale instance */
+    uint8_t mbuf_free_min;          /**< lowest number of free NimBLE mbufs seen while building advertising data (saturating) */
+    uint16_t mbuf_alloc_fail;       /**< advertising data that could not be built because no mbuf was free */
+    uint8_t connections;            /**< open links of the connectable sets right now */
+    uint16_t lane_resets;           /**< chip resets requested by the lane circuit breaker of the shaper */
+    uint8_t breaker_resets;         /**< consecutive breaker resets kept across resets (RTC memory, cleared on power-on / after 10 min) */
+    uint8_t breaker_suspended;      /**< 1 = the breaker would reset the chip again but stays suspended (reset loop guard) */
+    uint8_t lane_fail[BC2_DIAG_LANES]; /**< failed slot / direct starts per lane (saturating at 255) */
+    uint8_t reset_reason;           /**< esp_reset_reason_t of the last boot (1 power-on, 3 software, 4 panic, 6 task watchdog ...) */
+    uint16_t boot_count;            /**< boots since power-on (RTC memory, survives software resets, saturating) */
+    uint16_t transient;             /**< adapter calls (a whole start, or a set_data that hit the shortage on its first try) retried after a transient memory error (HCI 0x07, ENOMEM) */
+    uint16_t ctrl_resets;           /**< BLE controller resets the adapter performed because HCI 0x07 became persistent */
+    uint16_t heap_free_kb;          /**< free heap in KiB right now (saturating) */
+    uint32_t heap_min;              /**< lowest free heap since boot */
+} bc2_diag_t;
+
+/** Build DIAG_RSP (60 bytes, see docs/protocol.md section 27). */
+void bc2_encode_diag(bc2_frame_t *out, uint8_t seq, const bc2_diag_t *diag);
 
 /** Build STATS_RSP. */
 void bc2_encode_stats(bc2_frame_t *out, uint8_t seq, const bc2_stats_t *stats);

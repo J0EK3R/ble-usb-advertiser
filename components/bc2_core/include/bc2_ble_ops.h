@@ -56,6 +56,8 @@ typedef struct {
      * controller really sent the requested number of advertising events. Each completion is returned once.
      */
     bool (*take_done)(void *ctx, uint8_t *lane);
+    /** Optional (NULL = no diagnostics): fill the adapter part of the diagnostics (everything but lane_resets). */
+    void (*get_diag)(void *ctx, bc2_diag_t *out);
 } bc2_ble_ops_t;
 
 #ifdef __cplusplus

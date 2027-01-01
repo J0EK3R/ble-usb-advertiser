@@ -260,6 +260,38 @@ void bc2_encode_stats(bc2_frame_t *out, uint8_t seq, const bc2_stats_t *stats)
     }
 }
 
+void bc2_encode_diag(bc2_frame_t *out, uint8_t seq, const bc2_diag_t *d)
+{
+    frame_begin(out, BC2_MSG_DIAG_RSP, seq);
+    uint8_t *p = out->payload;
+    p[0] = d->last_op;
+    p[1] = d->last_lane;
+    put_u16(&p[2], d->last_rc);
+    unsigned o = 4;
+    for (unsigned i = 0; i < 3; i++) {                 /* the three most frequent failures */
+        p[o++] = d->top[i].op;
+        put_u16(&p[o], d->top[i].rc);
+        put_u16(&p[o + 2u], d->top[i].count);
+        o += 4u;
+    }
+    put_u16(&p[o], d->stale_events);
+    put_u16(&p[o + 2u], d->heals);
+    p[o + 4u] = d->mbuf_free_min;
+    put_u16(&p[o + 5u], d->mbuf_alloc_fail);
+    p[o + 7u] = d->connections;
+    put_u16(&p[o + 8u], d->lane_resets);
+    memcpy(&p[o + 10u], d->lane_fail, BC2_DIAG_LANES);
+    p[o + 10u + BC2_DIAG_LANES] = d->breaker_resets;
+    p[o + 11u + BC2_DIAG_LANES] = d->breaker_suspended;
+    p[o + 12u + BC2_DIAG_LANES] = d->reset_reason;
+    put_u16(&p[o + 13u + BC2_DIAG_LANES], d->boot_count);
+    put_u16(&p[o + 15u + BC2_DIAG_LANES], d->transient);
+    put_u16(&p[o + 17u + BC2_DIAG_LANES], d->ctrl_resets);
+    put_u16(&p[o + 19u + BC2_DIAG_LANES], d->heap_free_kb);
+    put_u32(&p[o + 21u + BC2_DIAG_LANES], d->heap_min);
+    out->len = BC2_DIAG_RSP_LEN;
+}
+
 bc2_status_t bc2_decode_get_stats(const bc2_frame_t *f, bool *reset)
 {
     if (f->len != 1) {

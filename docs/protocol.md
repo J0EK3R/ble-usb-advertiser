@@ -73,6 +73,7 @@ A frame with a bad CRC is never answered (its SEQ cannot be trusted).
 | 0x13 | STOP_ALL | H->D | Stop all sets. |
 | 0x14 | GET_STATUS | H->D | Query the device summary or one set. |
 | 0x20-0x22 | GET_STATS, GET_TUNING, SET_TUNING | H->D | Protocol 1.2: counters and tuning (section 20). |
+| 0x23 | GET_DIAG | H->D | Firmware 0.4.1 (additive to 1.3): adapter diagnostics (section 27). |
 | 0x30-0x3A | SCAN_START ... SET_FAILSAFE | H->D | Protocol 1.1: scanner and GATT central requests (section 14). |
 | 0x80 | ACK | D->H | Generic response (original type, status, optional extra bytes). |
 | 0x81 | HELLO_RSP | D->H | Capabilities. |
@@ -80,6 +81,7 @@ A frame with a bad CRC is never answered (its SEQ cannot be trusted).
 | 0x83 | SET_STATUS_RSP | D->H | Response to GET_STATUS(set_id). |
 | 0xA0-0xA1 | READ_RSP, GATT_STATUS_RSP | D->H | Protocol 1.1 responses (section 15). |
 | 0xA2 | STATS_RSP | D->H | Protocol 1.2 response to GET_STATS (section 20). |
+| 0xA3 | DIAG_RSP | D->H | Firmware 0.4.1 response to GET_DIAG (section 27). |
 | 0xC0-0xC8 | EVT_NOTIFY ... EVT_DROPPED | D->H | Protocol 1.1 asynchronous events (section 16). |
 | 0xE0 | EVT_SET_STOPPED | D->H | A set ended without a host request. |
 | 0xE1 | EVT_BUTTON | D->H | Button pressed, all sets were stopped. |
@@ -96,12 +98,14 @@ what is supported.
 | Range | Direction | Use |
 |-------|-----------|-----|
 | 0x20 - 0x22 | H->D | **protocol 1.2: GET_STATS, GET_TUNING, SET_TUNING (section 20)** |
-| 0x23 - 0x2F | H->D | reserved: future advertising / device management requests |
+| 0x23 | H->D | **firmware 0.4.1: GET_DIAG (section 27)** |
+| 0x24 - 0x2F | H->D | reserved: future advertising / device management requests |
 | 0x30 - 0x3A | H->D | **protocol 1.1: scanner and GATT central requests (section 14)** |
 | 0x3B - 0x4F | H->D | reserved: further GATT requests |
 | 0xA0 - 0xA1 | D->H | **protocol 1.1: responses to GATT requests (section 15)** |
 | 0xA2 | D->H | **protocol 1.2: STATS_RSP (section 20)** |
-| 0xA3 - 0xBF | D->H | reserved |
+| 0xA3 | D->H | **firmware 0.4.1: DIAG_RSP (section 27)** |
+| 0xA4 - 0xBF | D->H | reserved |
 | 0xC0 - 0xC8 | D->H | **protocol 1.1: asynchronous GATT events (section 16)** |
 | 0xC9 - 0xDF | D->H | reserved |
 | 0xE3 - 0xEF | D->H | future device events |
@@ -751,6 +755,16 @@ exceed it. A host that wants more devices checks `proto_minor >= 3` and `shaper_
 - **Safety is unchanged and immediate in both modes**: keep-alive timeout, button, HELLO, STOP_ALL and internal failures
   stop every lane at once (a failed stop is retried once, then the chip is reset, section 7) and clear all sets
   **including pending stops** (silence beats delivery). Keep-alive and the GATT safety stop are not touched by the shaper.
+- **Lane back-off and circuit breaker** (firmware 0.4.1): when a slot or direct start the scheduler makes on a lane fails,
+  the scheduler leaves that lane alone for 100 ms (at most 10 counted `ble_errors` per second and lane). Eight failed
+  starts in a row on one lane request a chip reset, exactly like a stop that failed twice: the host sees the port
+  disappear and reconnects. This guarantees that an endless error state of the controller or host stack cannot persist.
+  Host initiated starts (direct mode) are not part of it: they are answered with `BLE_ERROR`.
+  **Reset loop guard**: the number of consecutive breaker resets is kept in RTC memory (survives the software reset,
+  cleared by a power-on and after 10 minutes of stable uptime). After 3 consecutive breaker resets the breaker does not
+  reset the chip any more: the stick stays up, the failing lane stays backed off, failing sets are dropped as usual
+  (`EVT_SET_STOPPED`), and GET_DIAG shows `breaker_suspended` = 1 and `breaker_resets` = 3 (section 27). HELLO_RSP
+  is unchanged (protocol 1.3 compatibility); the other safety resets (a stop that failed twice) are not limited.
 - A set that is waiting for a slot is not on air; a connect request on a connectable slot ends the slot like it ends a
   direct set (the stick never accepts connections).
 
@@ -788,7 +802,7 @@ Produced with `tools/bc2adv.py` and checked byte-exact by `test/host/test_tuning
 | Frame | Bytes |
 |-------|-------|
 | HELLO seq 28, proto 1.3, keep-alive 1000 | `B2 06 01 1C 01 03 E8 03 A6 1C` |
-| HELLO_RSP seq 28: proto 1.3, fw 0.4.0, 5 sets, 24/27, interval 32..16384, keep-alive 1000, id 24:0A:BC:11:22:33, GATT block `07 04 38 1F 04`, shaper block `03 10 05` (35 bytes) | `B2 25 81 1C 42 43 32 41 44 56 00 01 03 00 04 00 05 18 1B 20 00 00 40 E8 03 24 0A BC 11 22 33 07 04 38 1F 04 03 10 05 E8 2A` |
+| HELLO_RSP seq 28: proto 1.3, fw 0.4.2, 5 sets, 24/27, interval 32..16384, keep-alive 1000, id 24:0A:BC:11:22:33, GATT block `07 04 38 1F 04`, shaper block `03 10 05` (35 bytes) | `B2 25 81 1C 42 43 32 41 44 56 00 01 03 00 04 02 05 18 1B 20 00 00 40 E8 03 24 0A BC 11 22 33 07 04 38 1F 04 03 10 05 EE 44` |
 | SET_TUNING seq 29, SHAPER_MODE = 2 | `B2 07 22 1D 04 02 00 00 00 9A C8` |
 | SET_TUNING seq 30, MIN_SENDS = 5 | `B2 07 22 1E 06 05 00 00 00 D4 13` |
 | GET_TUNING seq 31, SHAPER_STATE | `B2 03 21 1F 08 AF 3C` |
@@ -808,3 +822,58 @@ Notes for hosts (1.3):
 - Whether a given toy hub follows telegrams that arrive in 40 ms slots with a gap of 100-200 ms in between is a hardware
   question (it works with the bench hubs on Android and the Raspberry Pi); check `shaper_stop_late` and the slot gap counters.
 - `add_flags` rule: the host selects it per device kind (sections 11 and 12); whitened MouldKing, JieStar, PowerBox and CaDA Rev1 telegrams need `add_flags = 0`, CaDA Rev2 needs 1.
+
+## 27. Diagnostics: GET_DIAG (firmware 0.4.1, additive to 1.3)
+
+`ble_errors` of STATS_RSP only says that something failed. GET_DIAG tells which NimBLE call failed with which return
+code. STATS_RSP is already at the 60 byte frame maximum, so the diagnostics have their own request pair; protocol
+version stays 1.3. A firmware older than 0.4.1 answers `ACK(GET_DIAG, UNKNOWN_CMD)`, a 0.4.1 firmware answers before
+`HELLO` with `NO_SESSION` like every request. The counters run from power-up (HELLO and `GET_STATS reset` do not clear them).
+
+**GET_DIAG (0x23)**: empty payload (`BAD_LENGTH` otherwise). **DIAG_RSP (0xA3)**, 60 bytes since firmware 0.4.2 (a host reads at least the first 45; 0.4.1 sent 47, an earlier 0.4.1 build 45; fields beyond the received length count as 0), little endian:
+
+| Offset | Size | Field | Meaning |
+|--------|------|-------|---------|
+| 0 | 1 | last_op | operation of the last failed adapter call (table below, 0 = none yet) |
+| 1 | 1 | last_lane | lane of that call |
+| 2 | 2 | last_rc | its NimBLE return code (0x200 + x = HCI error x of the controller) |
+| 4 | 3 x 5 | top[3] | the three most frequent failures: `op u8, rc u16, count u16` (count 0 = unused) |
+| 19 | 2 | stale_events | completions that belonged to a run that was already stopped (ignored) |
+| 21 | 2 | heals | repairs of a lane whose NimBLE state had gone out of step (stale event, ghost instance) |
+| 23 | 1 | mbuf_free_min | lowest number of free NimBLE mbufs seen when building advertising data (255 = never sampled) |
+| 24 | 2 | mbuf_alloc_fail | advertising data that could not be built for lack of an mbuf |
+| 26 | 1 | connections | open links of connectable sets right now |
+| 27 | 2 | lane_resets | chip resets requested by the lane circuit breaker (section 24; it is 0 after every reboot) |
+| 29 | 16 | lane_fail[16] | failed scheduler / direct starts per lane, saturating at 255 |
+| 45 | 1 | breaker_resets | consecutive chip resets of the circuit breaker, kept in RTC memory across the reset (0 after power-on and after 10 min stable uptime) |
+| 46 | 1 | breaker_suspended | 1 = the breaker wanted to reset again but the reset loop guard refused (until the next reboot) |
+| 47 | 1 | reset_reason | firmware 0.4.2: `esp_reset_reason()` of the last boot (1 power-on, 3 software, 4 panic, 6 task watchdog, 9 brownout ...) |
+| 48 | 2 | boot_count | firmware 0.4.2: boots since power-on (RTC memory, so a software reset or crash counts, a power-on starts at 1) |
+| 50 | 2 | transient | firmware 0.4.2: adapter calls that hit a momentary memory shortage (HCI error 0x07, host ENOMEM) and were retried: a whole start (retried once) or a `set_data` (retried with the pause ladder below); a retry that works is not a `ble_error`. A start whose `set_data` used its ladder and then failed can count twice |
+| 52 | 2 | ctrl_resets | firmware 0.4.2: BLE controller resets the adapter performed because HCI 0x07 became persistent (see below) |
+| 54 | 2 | heap_free_kb | firmware 0.4.2: free heap in KiB now |
+| 56 | 4 | heap_min | firmware 0.4.2: lowest free heap since boot |
+
+**Transient memory errors (0.4.2).** The controller answers a configure / set_data burst with HCI error 0x07 (rc 519 =
+0x200 + 7) when it cannot get the memory at that moment. Two retry levels exist. First, `set_data` (in a start, an in-place
+update and the update fallback) is retried up to 5 times with growing pauses (1, 2, 4, 8, 16 ms, 31 ms in total; pauses
+below 5 ms busy-wait, longer ones sleep); a shortage that outlasts all of them resets the controller at once (see below).
+Slot lanes of the shaper do not retry an in-place update (the next slot carries the new data). Second, a start that fails
+with such an error is retried once as a whole: the adapter removes the instance, waits 10 ms and configures it once more
+from scratch (never through the reuse path). Only if that retry fails too the start counts as an error of the lane
+(`ble_errors`, back-off, circuit breaker as before). The first failure stays visible in the "most frequent failures" list. The bench showed that the controller can also degrade for good after minutes of clean running (a large share of all `set_data` calls then fails, `stop_all` does
+not help). When 16 of the last 64 `set_data` calls hit HCI 0x07 the adapter resets the controller through the host (HCI
+Reset, `ctrl_resets` counts it): all instances vanish, the running lanes are reported as failed so the shaper starts their
+sets again, GATT links drop like after any controller reset. A stop that returns rc 2 (`BLE_HS_EALREADY`) means "was not advertising any more" and is not an error.
+
+Operations: 1 configure, 2 set_addr, 3 set_data (start), 4 rsp_set_data, 5 start, 6 stop, 7 remove,
+8 update_set_data (in-place update), 9 update_fallback (stop / set_data / start of a direct set), 10 restart (after
+an ended connectable advertisement or a stale completion).
+
+Golden vector (`test_encode_diag` in `test/host/test_codec.c`, `tools/tests/test_diag_framing.py`): last failure `start` on
+lane 3 with rc 0x0203, top = (start, 0x0203, 300x) and (remove, 4, 2x), 5 stale events, 6 heals, mbuf low-water 17,
+1 mbuf failure, 2 connections, 9 lane resets, lane_fail[0] = 11, lane_fail[15] = 255, 2 breaker resets, suspended gives the payload
+
+`05 03 03 02 05 03 02 2C 01 07 04 00 02 00 00 00 00 00 00 05 00 06 00 11 01 00 02 09 00 0B 00 00 00 00 00 00 00 00 00 00 00 00 00 00 FF 02 01`
+
+`tools/bc2adv.py diag` prints it.

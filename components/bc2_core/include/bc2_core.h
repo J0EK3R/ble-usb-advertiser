@@ -45,7 +45,16 @@ typedef struct {
     bool (*write_droppable)(void *ctx, const uint8_t *data, size_t len);
     uint32_t (*now_us)(void *ctx);                                    /**< free running microsecond clock */
     void (*hard_reset)(void *ctx);                                    /**< reset the chip (guaranteed silence) */
+    /** Optional (NULL = unlimited resets): number of consecutive circuit breaker resets, kept across a software reset. */
+    uint8_t (*breaker_resets)(void *ctx);
+    /** Optional: record one more circuit breaker reset (called right before hard_reset()). */
+    void (*breaker_note)(void *ctx);
+    /** Optional: fill the platform part of GET_DIAG (reset reason, boot count, heap). */
+    void (*platform_diag)(void *ctx, bc2_diag_t *out);
 } bc2_io_ops_t;
+
+/** After this many consecutive circuit breaker resets the breaker stops resetting the chip (reset loop guard). */
+#define BC2_BREAKER_MAX_RESETS 3u
 
 /** LED states, ordered by display priority (highest first) as documented in README. */
 typedef enum {
@@ -91,6 +100,7 @@ typedef struct {
     bc2_stats_t stats;             /**< protocol 1.2 counters, zeroed by HELLO */
     uint8_t session_minor;         /**< protocol minor announced by the HELLO of the session (gates 1.3 behaviour) */
     bc2_shaper_t shaper;           /**< virtual set scheduler (protocol 1.3), owns the lanes of the BLE adapter */
+    bool breaker_suspended;        /**< the circuit breaker wanted another reset but BC2_BREAKER_MAX_RESETS was reached */
 } bc2_core_t;
 
 /**

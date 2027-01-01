@@ -35,7 +35,7 @@ static void test_no_session(void)
 static void test_unknown_and_reserved_types(void)
 {
     fake_env_t env;
-    const uint8_t types[] = {0x00, 0x03, 0x15, 0x23, 0x2F, BC2_RESERVED_GATT_REQ_FIRST, 0x40,
+    const uint8_t types[] = {0x00, 0x03, 0x15, 0x24, 0x2F, BC2_RESERVED_GATT_REQ_FIRST, 0x40,
                              BC2_RESERVED_GATT_REQ_LAST, BC2_RESERVED_GATT_RSP_FIRST,
                              BC2_RESERVED_GATT_RSP_LAST, BC2_RESERVED_GATT_EVT_FIRST,
                              BC2_RESERVED_GATT_EVT_LAST, BC2_MSG_ACK, BC2_MSG_READ_RSP, 0xFF};
@@ -475,8 +475,56 @@ static void test_led_states(void)
     ASSERT_EQ(BC2_LED_NO_HOST, bc2_core_led_state(&env.core, 50 + BC2_ERROR_DISPLAY_MS));
 }
 
+/** GET_DIAG: before HELLO refused, afterwards the adapter diagnostics plus the lane counters of the shaper. */
+static void test_get_diag(void)
+{
+    fake_env_t env;
+    bc2_frame_t fr;
+    memset(&env, 0, sizeof(env));
+    env.has_diag = true;
+    env.diag.last_op = BC2_DIAG_OP_START;
+    env.diag.last_rc = 0x0203;
+    env.diag.top[0] = (bc2_diag_rc_t){BC2_DIAG_OP_START, 0x0203, 7};
+    env.diag.mbuf_free_min = 9;
+    fake_init(&env);
+    fake_send(&env, BC2_MSG_GET_DIAG, NULL, 0);
+    ASSERT_ACK(&env, 0, BC2_MSG_GET_DIAG, BC2_ERR_NO_SESSION);
+    fake_hello(&env, 1000);
+    fake_clear(&env);
+    fake_send(&env, BC2_MSG_GET_DIAG, NULL, 0);
+    ASSERT_TRUE(fake_out_frame(&env, 0, &fr));
+    ASSERT_EQ(BC2_MSG_DIAG_RSP, fr.type);
+    ASSERT_EQ(BC2_DIAG_RSP_LEN, fr.len);
+    ASSERT_EQ(BC2_DIAG_OP_START, fr.payload[0]);
+    ASSERT_EQ(0x0203, fr.payload[2] | (fr.payload[3] << 8));
+    ASSERT_EQ(BC2_DIAG_OP_START, fr.payload[4]);                       /* top[0] */
+    ASSERT_EQ(7, fr.payload[7]);                                       /* top[0].count */
+    ASSERT_EQ(9, fr.payload[23]);                              /* mbuf_free_min */
+    fake_clear(&env);
+    fake_send(&env, BC2_MSG_GET_DIAG, (const uint8_t[]){1}, 1);        /* the request has no payload */
+    ASSERT_ACK(&env, 0, BC2_MSG_GET_DIAG, BC2_ERR_BAD_LENGTH);
+}
+
+/** An adapter without diagnostics still answers GET_DIAG (all zero). */
+static void test_get_diag_without_adapter_support(void)
+{
+    fake_env_t env;
+    bc2_frame_t fr;
+    memset(&env, 0, sizeof(env));                 /* has_diag stays false */
+    fake_init(&env);
+    fake_hello(&env, 1000);
+    fake_clear(&env);
+    fake_send(&env, BC2_MSG_GET_DIAG, NULL, 0);
+    ASSERT_TRUE(fake_out_frame(&env, 0, &fr));
+    ASSERT_EQ(BC2_MSG_DIAG_RSP, fr.type);
+    ASSERT_EQ(0, fr.payload[0]);
+    ASSERT_EQ(0, fr.payload[23]);
+}
+
 void run_core_tests(void)
 {
+    RUN_TEST(test_get_diag);
+    RUN_TEST(test_get_diag_without_adapter_support);
     RUN_TEST(test_no_session);
     RUN_TEST(test_unknown_and_reserved_types);
     RUN_TEST(test_hello_ok);

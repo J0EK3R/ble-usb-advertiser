@@ -77,6 +77,8 @@ typedef struct {
     int done_head, done_tail;
     int start_fail_data;            /**< start() fails (BLE error) for sets whose data[0] equals this while start_fail_count > 0; -1 = any */
     int start_fail_count;
+    bool has_diag;                  /**< get_diag() is offered (set before fake_init*()); it returns @c diag */
+    bc2_diag_t diag;                /**< what the fake adapter reports through get_diag() */
     uint32_t due_ms[BC2_SHAPER_MAX_LANES];   /**< fake_advance(): when the slot of a lane completes, 0 = none */
     int due_seen;                   /**< number of recorded calls already replayed by fake_advance() */
     /* IO fake */
@@ -85,6 +87,8 @@ typedef struct {
     uint32_t now_us;                /**< value returned by now_us() */
     uint32_t us_per_call;           /**< now_us() advances by this amount per call */
     int hard_resets;
+    uint8_t breaker_count;          /**< consecutive circuit breaker resets the fake "RTC memory" holds */
+    bool breaker_ops;               /**< offer breaker_resets / breaker_note (set before fake_init*()) */
     bool refuse_droppable;          /**< write_droppable() refuses (TX queue pressure) */
     /* GATT adapter fake */
     bool gatt_attached;             /**< false = core built without GATT */

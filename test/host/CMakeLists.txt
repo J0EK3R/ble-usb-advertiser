@@ -37,3 +37,24 @@ target_link_libraries(bc2_tests PRIVATE bc2_core bc2_txq bc2_scanfilter)
 target_compile_options(bc2_tests PRIVATE -Wall -Wextra -Werror)
 
 add_test(NAME bc2_tests COMMAND bc2_tests)
+
+# ---- stress tests of the shaper on the REAL BLE adapter against a simulated NimBLE (task 243) ----
+# bc2_ble.c is compiled for the host; nimble_stub/ provides the ESP-IDF headers it includes and the model of the
+# NimBLE host + controller. One process per case because the adapter keeps its state in statics.
+add_executable(bc2_stress_tests
+    test_shaper_stress.c
+    nimble_stub/nimble_stub.c
+    ${COMP}/bc2_ble/bc2_ble.c)
+target_include_directories(bc2_stress_tests PRIVATE
+    nimble_stub
+    ${COMP}/bc2_ble/include)
+target_compile_definitions(bc2_stress_tests PRIVATE BC2_HOST_TEST=1)
+target_link_libraries(bc2_stress_tests PRIVATE bc2_core)
+target_compile_options(bc2_stress_tests PRIVATE -Wall -Wextra -Werror)
+foreach(case baseline h1_update_fallback_race h1_stale_event_after_stop h1_termination_during_stop h4_ghost_instance_heals
+             breaker_poisoned_lane diag_names_the_failure transient_memory_error_recovers
+             transient_memory_error_persists transient_update_recovers degraded_controller_is_reset repeated_controller_resets_keep_the_sets
+             rare_shortage_does_not_reset
+             other_error_not_transient random)
+    add_test(NAME stress_${case} COMMAND bc2_stress_tests ${case})
+endforeach()

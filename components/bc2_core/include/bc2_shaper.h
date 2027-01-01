@@ -41,6 +41,10 @@ extern "C" {
 #define BC2_SHAPER_SLOT_MARGIN_MS 25u
 /** Consecutive failed slot starts after which a virtual set is dropped (EVT_SET_STOPPED). */
 #define BC2_SHAPER_FAIL_LIMIT 3u
+/** After a failed start the scheduler leaves that lane alone for this long (bounds the error rate to 10/s per lane). */
+#define BC2_SHAPER_LANE_RETRY_MS 100u
+/** Consecutive failed scheduler starts on one lane after which the chip is reset (circuit breaker, whatever the cause). */
+#define BC2_SHAPER_LANE_FAIL_LIMIT 8u
 
 /** State of one physical lane. */
 typedef enum {
@@ -59,6 +63,9 @@ typedef struct {
     uint32_t slot_deadline_ms;     /**< SLOT: stop the lane if no completion arrived until then */
     uint8_t events;                /**< SLOT: advertising events of the slot (credit when it is confirmed) */
     bool slot_counts;              /**< false once the data changed during the slot (no credit for it) */
+    uint8_t fail_streak;           /**< consecutive failed scheduler starts on this lane (circuit breaker) */
+    uint32_t retry_at_ms;          /**< the scheduler does not start anything here before this time (after a failure) */
+    bool retry_wait;               /**< @c retry_at_ms is valid */
 } bc2_lane_t;
 
 /** One virtual set: the shaper-owned copy of what the host started. */
@@ -92,6 +99,9 @@ typedef struct {
     uint8_t rr_next;               /**< round-robin pointer: id after the set that was picked last */
     uint16_t dropped_mask;         /**< virtual sets dropped after repeated failures, not yet reported */
     uint8_t resets;                /**< chip resets requested (a stop failed twice), consumed by the core */
+    uint8_t lane_fail[BC2_SHAPER_MAX_LANES];   /**< diagnostics: failed starts per lane (saturating at 255) */
+    uint8_t breaker_resets;        /**< circuit breaker reset requests, consumed by the core (which may suspend them) */
+    uint16_t lane_resets;          /**< diagnostics: chip resets requested by the lane circuit breaker */
 } bc2_shaper_t;
 
 /** Prepare the shaper; @p ble and @p stats must outlive it. */
@@ -133,8 +143,14 @@ int bc2_shaper_take_dropped(bc2_shaper_t *s);
 /** Fetch one requested chip reset (a stop failed twice); true if one was pending. */
 bool bc2_shaper_take_reset(bc2_shaper_t *s);
 
+/** Fetch one chip reset requested by the lane circuit breaker; the core may refuse it (reset loop guard). */
+bool bc2_shaper_take_breaker_reset(bc2_shaper_t *s);
+
 /** Run the scheduler: completions, deadlines, finished stops, mode switch, lane assignment. Idempotent. */
 void bc2_shaper_service(bc2_shaper_t *s, const bc2_tuning_t *t, uint32_t now_ms);
+
+/** Add the shaper part (per-lane start failures, circuit breaker resets) to the diagnostics. */
+void bc2_shaper_fill_diag(const bc2_shaper_t *s, bc2_diag_t *diag);
 
 /** True in shaped mode. */
 bool bc2_shaper_shaped(const bc2_shaper_t *s);

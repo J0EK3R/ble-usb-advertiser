@@ -757,8 +757,65 @@ static void test_slots_reuse_configuration(void)
 }
 
 /** Entry point of the shaper tests. */
+/**
+ * Circuit breaker reset loop guard: a lane that can never start makes the breaker reset the chip, but only
+ * BC2_BREAKER_MAX_RESETS times in a row (the counter lives in RTC memory on the stick); then it stays suspended,
+ * keeps backing the lane off and GET_DIAG reports the counter and the flag.
+ */
+static void test_breaker_reset_loop_guard(void)
+{
+    fake_env_t env;
+    memset(&env, 0, sizeof(env));
+    env.feedback = true;
+    env.breaker_ops = true;
+    fake_init(&env);
+    env.max_sets = 5;
+    fake_hello_minor(&env, 3, 10000);
+    tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
+    env.start_fail_count = 1000000;                 /* every start fails */
+    env.start_fail_data = -1;
+    env.error_rc = 0x207;
+    for (int round = 0; round < 40; round++) {      /* the host keeps starting its 16 sets, 500 ms apart */
+        for (uint8_t id = 0; id < 16; id++) {
+            start_set(&env, id);
+        }
+        fake_advance(&env, 500, false);
+    }
+    ASSERT_EQ(BC2_BREAKER_MAX_RESETS, env.hard_resets);   /* resets 1..3 happened, the 4th was refused */
+    ASSERT_EQ(BC2_BREAKER_MAX_RESETS, env.breaker_count);
+    fake_clear(&env);
+    fake_send(&env, BC2_MSG_GET_DIAG, NULL, 0);
+    const bc2_frame_t fr = last_frame(&env);
+    ASSERT_EQ(BC2_MSG_DIAG_RSP, fr.type);
+    ASSERT_EQ(BC2_BREAKER_MAX_RESETS, fr.payload[45]);
+    ASSERT_EQ(1, fr.payload[46]);
+}
+
+/** Without persistent counter support (breaker_resets == NULL) the breaker resets without limit and never suspends. */
+static void test_breaker_without_rtc_counter_is_unlimited(void)
+{
+    fake_env_t env;
+    memset(&env, 0, sizeof(env));
+    env.feedback = true;
+    fake_init(&env);
+    env.max_sets = 5;
+    fake_hello_minor(&env, 3, 10000);
+    tuning_set(&env, BC2_TUNE_SHAPER_MODE, 2);
+    env.start_fail_count = 1000000;
+    env.start_fail_data = -1;
+    for (int round = 0; round < 40; round++) {
+        for (uint8_t id = 0; id < 16; id++) {
+            start_set(&env, id);
+        }
+        fake_advance(&env, 500, false);
+    }
+    ASSERT_TRUE(env.hard_resets > (int)BC2_BREAKER_MAX_RESETS);
+}
+
 void run_shaper_tests(void)
 {
+    RUN_TEST(test_breaker_reset_loop_guard);
+    RUN_TEST(test_breaker_without_rtc_counter_is_unlimited);
     RUN_TEST(test_direct_identity);
     RUN_TEST(test_enter_shaped);
     RUN_TEST(test_round_robin_16_sets);

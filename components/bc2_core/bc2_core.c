@@ -106,6 +106,17 @@ static void settle_shaper(bc2_core_t *core, uint32_t now_ms)
     while (bc2_shaper_take_reset(&core->shaper)) {
         core->io.hard_reset(core->io.ctx);
     }
+    while (bc2_shaper_take_breaker_reset(&core->shaper)) {
+        const uint8_t done = core->io.breaker_resets != NULL ? core->io.breaker_resets(core->io.ctx) : 0u;
+        if (done >= BC2_BREAKER_MAX_RESETS) {
+            core->breaker_suspended = true;       /* reset loop guard: stay up, the lane stays backed off */
+            continue;
+        }
+        if (core->io.breaker_note != NULL) {
+            core->io.breaker_note(core->io.ctx);
+        }
+        core->io.hard_reset(core->io.ctx);
+    }
     core->tuning.shaper_state = bc2_shaper_shaped(&core->shaper) ? 1u : 0u;
     int dropped;
     while ((dropped = bc2_shaper_take_dropped(&core->shaper)) >= 0) {
@@ -151,6 +162,7 @@ static bool is_known_request(uint8_t type)
     case BC2_MSG_STOP_ALL:
     case BC2_MSG_GET_STATUS:
     case BC2_MSG_GET_STATS:
+    case BC2_MSG_GET_DIAG:
     case BC2_MSG_GET_TUNING:
     case BC2_MSG_SET_TUNING:
         return true;
@@ -399,6 +411,30 @@ static void handle_get_stats(bc2_core_t *core, const bc2_frame_t *fr, uint32_t n
     }
 }
 
+/** GET_DIAG: adapter diagnostics plus the lane counters of the shaper (an adapter without diagnostics answers zeros). */
+static void handle_get_diag(bc2_core_t *core, const bc2_frame_t *fr)
+{
+    const bc2_status_t st = bc2_decode_empty(fr);
+    if (st != BC2_OK) {
+        send_ack(core, fr->seq, fr->type, st, NULL, 0);
+        return;
+    }
+    bc2_diag_t diag;
+    memset(&diag, 0, sizeof(diag));
+    if (core->ble.get_diag != NULL) {
+        core->ble.get_diag(core->ble.ctx, &diag);
+    }
+    bc2_shaper_fill_diag(&core->shaper, &diag);
+    diag.breaker_resets = core->io.breaker_resets != NULL ? core->io.breaker_resets(core->io.ctx) : 0u;
+    diag.breaker_suspended = core->breaker_suspended ? 1u : 0u;
+    if (core->io.platform_diag != NULL) {
+        core->io.platform_diag(core->io.ctx, &diag);
+    }
+    bc2_frame_t frame;
+    bc2_encode_diag(&frame, fr->seq, &diag);
+    send_frame(core, &frame);
+}
+
 /** GET_TUNING: ACK extra = key u8, value i32. */
 static void handle_get_tuning(bc2_core_t *core, const bc2_frame_t *fr)
 {
@@ -481,6 +517,9 @@ static void handle_frame(bc2_core_t *core, const bc2_frame_t *fr, uint32_t now_m
     }
     case BC2_MSG_GET_STATS:
         handle_get_stats(core, fr, now_ms);
+        break;
+    case BC2_MSG_GET_DIAG:
+        handle_get_diag(core, fr);
         break;
     case BC2_MSG_GET_TUNING:
         handle_get_tuning(core, fr);

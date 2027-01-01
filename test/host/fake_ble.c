@@ -111,13 +111,19 @@ static bool f_take_done(void *ctx, uint8_t *lane)
     return true;
 }
 
+static void f_get_diag(void *ctx, bc2_diag_t *out)
+{
+    *out = ((fake_env_t *)ctx)->diag;
+}
+
 /** Operations table of the fake; take_done only when the feedback is switched on. */
 static bc2_ble_ops_t make_ble_ops(fake_env_t *env)
 {
     return (bc2_ble_ops_t){.ctx = env, .ready = f_ready, .max_sets = f_max_sets,
                            .device_id = f_device_id, .start = f_start, .update = f_update,
                            .stop = f_stop, .take_failure = f_take_failure,
-                           .take_done = env->feedback ? f_take_done : NULL};
+                           .take_done = env->feedback ? f_take_done : NULL,
+                           .get_diag = env->has_diag ? f_get_diag : NULL};
 }
 
 /* ---- fake bc2_io_ops_t ---- */
@@ -140,6 +146,8 @@ static uint32_t f_now_us(void *ctx)
 }
 
 static void f_hard_reset(void *ctx) { ((fake_env_t *)ctx)->hard_resets++; }
+static uint8_t f_breaker_resets(void *ctx) { return ((fake_env_t *)ctx)->breaker_count; }
+static void f_breaker_note(void *ctx) { ((fake_env_t *)ctx)->breaker_count++; }
 
 static bool f_write_droppable(void *ctx, const uint8_t *data, size_t len)
 {
@@ -276,11 +284,17 @@ static void replay_calls(fake_env_t *env);
 
 void fake_init_conns(fake_env_t *env, uint8_t max_conns)
 {
-    const bool feedback = env->feedback;          /* chosen by the test before the init call */
+    const bool feedback = env->feedback;
+    const bool has_diag = env->has_diag;
+    const bool breaker_ops = env->breaker_ops;
+    const bc2_diag_t diag = env->diag;          /* chosen by the test before the init call */
     fake_init_no_gatt(env);
     env->gatt_attached = true;
     env->max_conns = max_conns;
     env->feedback = feedback;
+    env->has_diag = has_diag;
+    env->breaker_ops = breaker_ops;
+    env->diag = diag;
     const bc2_ble_ops_t ble = make_ble_ops(env);
     const bc2_gatt_ops_t gatt = {.ctx = env, .max_conns = g_max_conns, .scan_start = g_scan_start,
                                  .scan_stop = g_scan_stop, .connect = g_connect,
@@ -289,7 +303,9 @@ void fake_init_conns(fake_env_t *env, uint8_t max_conns)
                                  .write_cmd = g_write_cmd, .subscribe = g_subscribe,
                                  .poll_event = g_poll_event, .stats = g_stats};
     const bc2_io_ops_t io = {.ctx = env, .write = f_write, .write_droppable = f_write_droppable,
-                             .now_us = f_now_us, .hard_reset = f_hard_reset};
+                             .now_us = f_now_us, .hard_reset = f_hard_reset,
+                             .breaker_resets = env->breaker_ops ? f_breaker_resets : NULL,
+                             .breaker_note = env->breaker_ops ? f_breaker_note : NULL};
     bc2_core_init(&env->core, &ble, &gatt, &io);
 }
 
@@ -301,15 +317,23 @@ void fake_init(fake_env_t *env)
 void fake_init_no_gatt(fake_env_t *env)
 {
     const bool feedback = env->feedback;
+    const bool has_diag = env->has_diag;
+    const bool breaker_ops = env->breaker_ops;
+    const bc2_diag_t diag = env->diag;
     memset(env, 0, sizeof(*env));
     env->ready = true;
     env->max_sets = 5;
     env->seq = 1;
     env->start_fail_data = -1;
     env->feedback = feedback;
+    env->has_diag = has_diag;
+    env->breaker_ops = breaker_ops;
+    env->diag = diag;
     const bc2_ble_ops_t ble = make_ble_ops(env);
     const bc2_io_ops_t io = {.ctx = env, .write = f_write, .now_us = f_now_us,
-                             .hard_reset = f_hard_reset};
+                             .hard_reset = f_hard_reset,
+                             .breaker_resets = env->breaker_ops ? f_breaker_resets : NULL,
+                             .breaker_note = env->breaker_ops ? f_breaker_note : NULL};
     bc2_core_init(&env->core, &ble, NULL, &io);
 }
 
