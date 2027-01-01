@@ -21,9 +21,9 @@ extern "C" {
 /* ------------------------------------------------------------------------- */
 
 #define BC2_PROTO_MAJOR 1      /**< Incompatible protocol changes bump this. */
-#define BC2_PROTO_MINOR 2      /**< Additive protocol changes bump this (1.1 = GATT central, docs/protocol.md 13+; 1.2 = statistics and tuning, section 20). */
+#define BC2_PROTO_MINOR 3      /**< Additive protocol changes bump this (1.1 = GATT central, docs/protocol.md 13+; 1.2 = statistics and tuning, section 20; 1.3 = virtual sets / shaper, sections 23-26). */
 #define BC2_FW_MAJOR 0         /**< Firmware version reported in HELLO_RSP. */
-#define BC2_FW_MINOR 3
+#define BC2_FW_MINOR 4
 #define BC2_FW_PATCH 0
 
 /* ------------------------------------------------------------------------- */
@@ -53,6 +53,12 @@ extern "C" {
 #define BC2_MAGIC "BC2ADV"              /**< 6 byte magic at the start of HELLO_RSP. */
 #define BC2_MAGIC_LEN 6u
 #define BC2_HELLO_RSP_LEN 32u           /**< Payload length of HELLO_RSP (27 bytes in protocol 1.0). */
+#define BC2_HELLO_RSP_LEN_EXT 35u       /**< Payload length of HELLO_RSP for a host that announced protocol minor >= 3. */
+#define BC2_STATS_RSP_LEN 40u           /**< Payload length of STATS_RSP up to protocol 1.2. */
+#define BC2_STATS_RSP_LEN_EXT 60u       /**< Payload length of STATS_RSP for a host that announced protocol minor >= 3. */
+#define BC2_PROTO_MINOR_SHAPER 3u       /**< First protocol minor that knows virtual sets and the extended responses. */
+#define BC2_SHAPER_FLAG_VIRTUAL_SETS 0x01u   /**< HELLO_RSP shaper_flags bit0: set_ids up to max_virtual_sets-1 are accepted. */
+#define BC2_SHAPER_FLAG_FEEDBACK 0x02u       /**< HELLO_RSP shaper_flags bit1: real send feedback (ADV_COMPLETE) is available. */
 
 /** SET_START flag bits. */
 #define BC2_FLAG_ADD_AD_FLAGS 0x01u     /**< bit0: add AD flags field 02 01 06. */
@@ -287,6 +293,11 @@ typedef struct {
     uint8_t max_value_len;          /**< largest GATT value in one frame (56) */
     uint8_t max_scan_data;          /**< largest advertising data in a scan report (31) */
     uint8_t failsafe_slots;         /**< failsafe writes per connection (4, 0 if unsupported) */
+    /* ---- protocol 1.3, only encoded when @c extended is set (host announced minor >= 3) ---- */
+    bool extended;                  /**< encode the 3 shaper bytes (payload 35 instead of 32 bytes) */
+    uint8_t shaper_flags;           /**< BC2_SHAPER_FLAG_* */
+    uint8_t max_virtual_sets;       /**< number of accepted set_ids (16) */
+    uint8_t physical_sets;          /**< advertising instances on the chip, equal to max_sets */
 } bc2_hello_rsp_t;
 
 /** Content of PONG. */
@@ -313,20 +324,39 @@ typedef struct {
 typedef enum {
     BC2_TUNE_CHAN_MAP = 1,          /**< advertising channels of sets started afterwards: bit0 = 37, bit1 = 38, bit2 = 39; 1..7, default 7 */
     BC2_TUNE_INTERVAL_SPREAD = 2,   /**< sets started afterwards use interval_max = interval + spread (0.625 ms units); 0..1024, default 0 */
-    BC2_TUNE_UPDATE_MODE = 3        /**< 0 = change the data of the running set in place (default), 1 = stop and start the set again on every SET_UPDATE */
+    BC2_TUNE_UPDATE_MODE = 3,       /**< 0 = change the data of the running set in place (default), 1 = stop and start the set again on every SET_UPDATE */
+    /* ---- protocol 1.3 (shaper) ---- */
+    BC2_TUNE_SHAPER_MODE = 4,       /**< 0 = off (no free lane = NO_RESOURCES), 1 = automatic (default), 2 = always shaped */
+    BC2_TUNE_SLOT_EVENTS = 5,       /**< advertising events per slot; 1..8, default 2 */
+    BC2_TUNE_MIN_SENDS = 6,         /**< events every new value must be confirmed on air; 1..16, default 3 */
+    BC2_TUNE_MAX_AGE_MS = 7,        /**< an unchanged set not served for this long gets "hot" priority; 50..5000, default 400 */
+    BC2_TUNE_SHAPER_STATE = 8       /**< read only: 0 = direct, 1 = shaped */
 } bc2_tune_key_t;
 
 #define BC2_TUNE_CHAN_MAP_DEFAULT 7u
 #define BC2_TUNE_SPREAD_MAX 1024u
 
-/** Values of the tuning keys; the all-defaults state is {7, 0, 0}. */
+#define BC2_TUNE_SHAPER_MODE_DEFAULT 1u
+#define BC2_TUNE_SLOT_EVENTS_DEFAULT 2u
+#define BC2_TUNE_MIN_SENDS_DEFAULT 3u
+#define BC2_TUNE_MAX_AGE_DEFAULT 400u
+
+/** Values of the tuning keys; bc2_tuning_defaults() gives the all-defaults state. */
 typedef struct {
     uint8_t chan_map;
     uint16_t interval_spread;
     uint8_t update_mode;
+    uint8_t shaper_mode;            /**< protocol 1.3 key 4 */
+    uint8_t slot_events;            /**< key 5 */
+    uint8_t min_sends;              /**< key 6 */
+    uint16_t max_age_ms;            /**< key 7 */
+    uint8_t shaper_state;           /**< key 8, read only: maintained by the core (0 direct, 1 shaped) */
 } bc2_tuning_t;
 
-/** Content of STATS_RSP: counters since HELLO (or the last reset), 40 bytes on the wire. */
+/** The default value of every tuning key (what HELLO restores). */
+bc2_tuning_t bc2_tuning_defaults(void);
+
+/** Content of STATS_RSP: counters since HELLO (or the last reset), 40 bytes on the wire (60 with the 1.3 extension). */
 typedef struct {
     uint32_t uptime_ms;
     uint32_t frames_rx;             /**< valid frames received */
@@ -338,6 +368,13 @@ typedef struct {
     uint32_t update_us_max;         /**< longest processing time since the counters started */
     uint32_t update_us_total;       /**< sum of all processing times (average = total / set_updates) */
     uint32_t gatt_drops;            /**< scan reports and notifications dropped (sum of both 16 bit totals) */
+    /* ---- protocol 1.3, only encoded when @c extended is set (host announced minor >= 3) ---- */
+    bool extended;                  /**< encode the 5 shaper counters (payload 60 instead of 40 bytes); not a counter */
+    uint32_t shaper_slots;          /**< slots started */
+    uint32_t shaper_completes;      /**< ADV_COMPLETE confirmations of slots */
+    uint32_t shaper_slot_timeouts;  /**< slots stopped by the shaper because no completion arrived in time */
+    uint32_t shaper_gap_ms_max;     /**< longest wait of a running set between two slots (shaped mode only) */
+    uint32_t shaper_stop_late;      /**< pending stops dropped after BC2_SHAPER_STOP_FLUSH_MAX_MS without full credit */
 } bc2_stats_t;
 
 /** Build STATS_RSP. */

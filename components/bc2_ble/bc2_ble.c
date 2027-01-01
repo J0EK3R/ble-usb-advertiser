@@ -2,9 +2,16 @@
  * @file bc2_ble.c
  * @brief NimBLE extended-advertising adapter used with legacy PDUs only (see docs/protocol.md).
  *
- * Every protocol set maps to one NimBLE instance with legacy_pdu = 1, so only 31 byte legacy
- * PDUs on channels 37/38/39 appear on air. Updates change the data of the running instance in
- * place (legal for legacy PDUs), which keeps the latency to a few milliseconds.
+ * Every LANE (the ops speak of "set_id", which since protocol 1.3 is the lane number chosen by the
+ * shaper) maps to one NimBLE instance with legacy_pdu = 1, so only 31 byte legacy PDUs on channels
+ * 37/38/39 appear on air. Updates change the data of the running instance in place (legal for legacy
+ * PDUs), which keeps the latency to a few milliseconds.
+ *
+ * Slots (protocol 1.3): a lane started with max_events > 0 stops by itself after that many advertising
+ * events. NimBLE reports this as BLE_GAP_EVENT_ADV_COMPLETE (ble_gap_rx_adv_set_terminated(): the
+ * controller status 0x43 "limit reached" arrives as reason BLE_HS_ETIMEOUT, whereas an ended connectable
+ * advertisement has reason 0 and a connection handle). The adapter queues the lane in a bit mask that the
+ * shaper polls with take_done() and wakes the core task through the wake callback.
  *
  * Threading: bc2_core calls the ops from the USB/core task, NimBLE calls gap_event() from the
  * host task. Shared state is guarded by a short critical section that is never held while
@@ -33,6 +40,16 @@ typedef struct {
     bool active;          /**< set is supposed to advertise (a restart is wanted when it stops) */
     bool needs_restart;   /**< restart failed while a connection was still open, retry on disconnect */
     uint8_t flags;        /**< SET_START flags (AD flags bit, PDU type) */
+    uint8_t max_events;   /**< event limit the lane was started with (0 = until stopped = not a slot) */
+    bool slot;            /**< a limited slot is on air: its ADV_COMPLETE means "slot done" */
+    bool cfg_valid;       /**< the NimBLE instance is configured with @c cfg (so a slot may reuse it) */
+    struct {
+        uint8_t flags;
+        int8_t tx_power;
+        uint8_t chan_map;
+        uint16_t interval;
+        uint16_t spread;
+    } cfg;                /**< parameters of the configured instance */
 } inst_t;
 
 /** Asynchronous failure of a set, collected for bc2_core_tick(). */
@@ -44,6 +61,8 @@ typedef struct {
 static inst_t s_inst[MAX_SETS];
 static failure_t s_fail[MAX_SETS];
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;   /* guards s_inst / s_fail / counters */
+static uint32_t s_done;                                      /* lanes whose slot completed, bit n = lane n (s_mux) */
+static void (*s_wake)(void);                                 /* called after a slot completed (host task) */
 static volatile bool s_synced;                               /* host synced with the controller */
 static int s_connections;                                    /* currently open (to be terminated) links */
 static uint8_t s_mac[6];                                     /* Bluetooth MAC, display order */
@@ -84,6 +103,14 @@ static void make_address(uint8_t id, ble_addr_t *addr)
     }
     addr->val[0] = (uint8_t)(addr->val[0] ^ (id + 1u));   /* last byte differs per instance */
     addr->val[5] |= 0xC0;                         /* static random address marker */
+}
+
+/** Ask the core task to run now (a slot completed, the next one should start without waiting for the tick). */
+static void wake_core(void)
+{
+    if (s_wake != NULL) {
+        s_wake();
+    }
 }
 
 /** Try to (re)start an instance after its advertising ended (connection attempt). */
@@ -159,9 +186,22 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         portEXIT_CRITICAL(&s_mux);
         retry_pending_restarts();
         break;
-    case BLE_GAP_EVENT_ADV_COMPLETE:
-        restart_instance(id);                     /* advertising ended because a peer connected */
+    case BLE_GAP_EVENT_ADV_COMPLETE: {
+        bool slot;
+        portENTER_CRITICAL(&s_mux);
+        slot = s_inst[id].slot;
+        if (slot) {
+            s_inst[id].slot = false;
+            s_done |= 1u << id;                   /* reason BLE_HS_ETIMEOUT = events sent; 0 = a peer connected */
+        }
+        portEXIT_CRITICAL(&s_mux);
+        if (slot) {
+            wake_core();                          /* the shaper starts the next slot, no restart here */
+        } else {
+            restart_instance(id);                 /* advertising ended because a peer connected */
+        }
         break;
+    }
     default:
         break;
     }
@@ -216,8 +256,37 @@ static void abort_start(uint8_t id)
 {
     portENTER_CRITICAL(&s_mux);
     s_inst[id].active = false;
+    s_inst[id].slot = false;
+    s_inst[id].cfg_valid = false;
     portEXIT_CRITICAL(&s_mux);
     ble_gap_ext_adv_remove(id);
+}
+
+/** True if the instance is already configured exactly as @p p asks (the reuse decision of a slot). */
+static bool same_config(const inst_t *inst, const bc2_set_params_t *p)
+{
+    return inst->cfg_valid && inst->cfg.flags == p->flags && inst->cfg.tx_power == p->tx_power &&
+           inst->cfg.chan_map == p->chan_map && inst->cfg.interval == p->interval &&
+           inst->cfg.spread == p->interval_spread;
+}
+
+/** Configure the instance from scratch: parameters, address, data and the empty scan response if needed. */
+static int configure_instance(uint8_t id, const bc2_set_params_t *p, const uint8_t *ad, size_t ad_len, int8_t *applied_tx)
+{
+    struct ble_gap_ext_adv_params params = make_params(p);
+    ble_addr_t addr;
+    make_address(id, &addr);
+    int rc = ble_gap_ext_adv_configure(id, &params, applied_tx, gap_event, (void *)(uintptr_t)id);
+    if (rc == 0) {
+        rc = ble_gap_ext_adv_set_addr(id, &addr);
+    }
+    if (rc == 0) {
+        rc = ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len));
+    }
+    if (rc == 0 && params.scannable) {
+        rc = set_empty_scan_response(id);
+    }
+    return rc;
 }
 
 static bc2_status_t op_start(void *ctx, uint8_t id, const bc2_set_params_t *p, int8_t *applied_tx,
@@ -234,27 +303,47 @@ static bc2_status_t op_start(void *ctx, uint8_t id, const bc2_set_params_t *p, i
         return BC2_ERR_PAYLOAD_TOO_LARGE;
     }
 
-    struct ble_gap_ext_adv_params params = make_params(p);
-    ble_addr_t addr;
-    make_address(id, &addr);
-    int rc = ble_gap_ext_adv_configure(id, &params, applied_tx, gap_event, (void *)(uintptr_t)id);
-    if (rc == 0) {
-        rc = ble_gap_ext_adv_set_addr(id, &addr);
-    }
-    if (rc == 0) {
+    bool reuse;
+    portENTER_CRITICAL(&s_mux);
+    reuse = p->reuse && same_config(&s_inst[id], p);
+    s_done &= ~(1u << id);                           /* a completion of an earlier slot must not count for this one */
+    portEXIT_CRITICAL(&s_mux);
+
+    int rc;
+    if (reuse) {
+        /* Identical configuration of an idle instance: only the data changes (about 2 HCI commands, not 6). */
         rc = ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len));
-    }
-    if (rc == 0 && params.scannable) {
-        rc = set_empty_scan_response(id);
+    } else {
+        bool had_config;
+        portENTER_CRITICAL(&s_mux);
+        had_config = s_inst[id].cfg_valid;
+        s_inst[id].cfg_valid = false;
+        portEXIT_CRITICAL(&s_mux);
+        if (had_config) {
+            ble_gap_ext_adv_remove(id);              /* free the old configuration (best effort) */
+        }
+        rc = configure_instance(id, p, ad, ad_len, applied_tx);
+        if (rc == 0) {
+            portENTER_CRITICAL(&s_mux);
+            s_inst[id].cfg_valid = true;
+            s_inst[id].cfg.flags = p->flags;
+            s_inst[id].cfg.tx_power = p->tx_power;
+            s_inst[id].cfg.chan_map = p->chan_map;
+            s_inst[id].cfg.interval = p->interval;
+            s_inst[id].cfg.spread = p->interval_spread;
+            portEXIT_CRITICAL(&s_mux);
+        }
     }
     if (rc == 0) {
         portENTER_CRITICAL(&s_mux);                  /* active before start: ADV_COMPLETE may come at once */
         s_inst[id].active = true;
         s_inst[id].needs_restart = false;
         s_inst[id].flags = p->flags;
+        s_inst[id].max_events = p->max_events;
+        s_inst[id].slot = p->max_events > 0;
         s_fail[id].pending = false;
         portEXIT_CRITICAL(&s_mux);
-        rc = ble_gap_ext_adv_start(id, 0, 0);        /* duration 0, no event limit: until stopped */
+        rc = ble_gap_ext_adv_start(id, 0, p->max_events);   /* duration 0; max_events 0 = until stopped */
     }
     if (rc != 0) {
         abort_start(id);
@@ -269,8 +358,10 @@ static bc2_status_t op_update(void *ctx, uint8_t id, uint16_t mfr_id, const uint
 {
     (void)ctx;
     uint8_t flags;
+    uint8_t max_events;
     portENTER_CRITICAL(&s_mux);
     flags = s_inst[id].flags;
+    max_events = s_inst[id].max_events;
     portEXIT_CRITICAL(&s_mux);
 
     uint8_t ad[BC2_LEGACY_ADV_MAX];
@@ -285,12 +376,19 @@ static bc2_status_t op_update(void *ctx, uint8_t id, uint16_t mfr_id, const uint
         fallback_used = true;
         /* Fallback: some controllers refuse changes while enabled -> stop, set data, start. */
         s_fallback_updates++;
+        if (max_events > 0) {
+            /* Re-arm the slot: ADV_COMPLETE may already have cleared it (shaper not drained yet). Without
+             * this the restarted, event-limited lane would end in restart_instance() and run unlimited. */
+            portENTER_CRITICAL(&s_mux);
+            s_inst[id].slot = s_inst[id].active;
+            portEXIT_CRITICAL(&s_mux);
+        }
         rc = ble_gap_ext_adv_stop(id);
         if (rc == 0 || rc == BLE_HS_EALREADY) {
             rc = ble_gap_ext_adv_set_data(id, make_mbuf(ad, ad_len));
         }
         if (rc == 0) {
-            rc = ble_gap_ext_adv_start(id, 0, 0);
+            rc = ble_gap_ext_adv_start(id, 0, max_events);   /* a slot stays a slot (no event limit would never end) */
         }
     }
     if (rc != 0) {
@@ -311,6 +409,9 @@ static bool op_stop(void *ctx, uint8_t id)
     portENTER_CRITICAL(&s_mux);
     s_inst[id].active = false;                       /* first: no restart from the host task any more */
     s_inst[id].needs_restart = false;
+    s_inst[id].slot = false;                         /* an ADV_COMPLETE of the stop is not a finished slot */
+    s_inst[id].cfg_valid = false;                    /* the instance is removed below */
+    s_done &= ~(1u << id);
     portEXIT_CRITICAL(&s_mux);
     int rc = ble_gap_ext_adv_stop(id);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
@@ -330,6 +431,22 @@ static bool op_take_failure(void *ctx, uint8_t *id, uint8_t *reason)
             s_fail[i].pending = false;
             *id = i;
             *reason = s_fail[i].reason;
+            found = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return found;
+}
+
+static bool op_take_done(void *ctx, uint8_t *lane)
+{
+    (void)ctx;
+    bool found = false;
+    portENTER_CRITICAL(&s_mux);
+    for (uint8_t i = 0; i < MAX_SETS && !found; i++) {
+        if ((s_done & (1u << i)) != 0) {
+            s_done &= ~(1u << i);
+            *lane = i;
             found = true;
         }
     }
@@ -367,6 +484,11 @@ esp_err_t bc2_ble_init(void)
     return ESP_OK;
 }
 
+void bc2_ble_set_wake(void (*cb)(void))
+{
+    s_wake = cb;
+}
+
 const bc2_ble_ops_t *bc2_ble_ops(void)
 {
     static const bc2_ble_ops_t ops = {
@@ -378,6 +500,7 @@ const bc2_ble_ops_t *bc2_ble_ops(void)
         .update = op_update,
         .stop = op_stop,
         .take_failure = op_take_failure,
+        .take_done = op_take_done,
     };
     return &ops;
 }

@@ -19,6 +19,7 @@ void run_scanfilter_tests(void);
 void run_gatt_core_tests(void);
 void run_core_tests(void);
 void run_tuning_tests(void);
+void run_shaper_tests(void);
 
 int main(void)
 {
@@ -31,6 +32,7 @@ int main(void)
     run_gatt_core_tests();
     run_core_tests();
     run_tuning_tests();
+    run_shaper_tests();
     printf("\n%d tests run, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;
 }

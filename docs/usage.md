@@ -45,7 +45,15 @@ python tools/bc2adv.py hold --set 0 --data 0102 --pdu scan --no-flags --interval
 python tools/bc2adv.py shell                       # interactive: start/update/stop/stopall/status
 python tools/bc2adv.py bench --set 0 --rate 50 --seconds 10
 python tools/bc2adv.py fuzz
+python tools/bc2adv.py stats                       # counters (protocol 1.2; with 1.3 firmware also the shaper counters)
+python tools/bc2adv.py tuning                      # read all tuning values; `tuning shaper_mode 2` changes one
+python tools/bc2adv.py shaper --sets 8 --rate 20 --seconds 10    # 8 virtual sets, 20 updates/s, prints the shaper counters
 ```
+
+More than 5 devices (firmware 0.4.0, protocol 1.3): the stick time-shares up to 16 sets over its 5 advertising
+instances (protocol sections 23-26). Up to 5 sets nothing changes; the 6th set switches the shaper on. `shaper --mode 2`
+forces shaping with few sets for bench tests, `tuning` shows `shaper_state` (0 direct, 1 shaped), `shaper` and `stats`
+show slots, confirmed completions, timeouts, the longest gap and late stops.
 
 GATT commands (firmware 0.2.0, protocol 1.1). Addresses come from `scan`; handles come from `discover`. One-shot
 commands connect, do their job and disconnect again (a new HELLO ends every link, so links never survive between two

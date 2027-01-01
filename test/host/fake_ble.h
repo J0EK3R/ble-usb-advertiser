@@ -11,7 +11,7 @@
 #include "bc2_core.h"
 #include "bc2_gatt.h"
 
-#define FAKE_MAX_CALLS 64
+#define FAKE_MAX_CALLS 512
 #define FAKE_MAX_OUT 2048
 
 /** Kinds of recorded BLE calls. */
@@ -27,6 +27,11 @@ typedef struct {
     uint8_t flags;
     uint8_t chan_map;               /**< tuning values the core handed to start() */
     uint16_t interval_spread;
+    uint16_t interval;              /**< interval handed to start() (0.625 ms units) */
+    int8_t tx_power;                /**< tx power handed to start() */
+    uint8_t max_events;             /**< protocol 1.3 slot length handed to start() (0 = unlimited) */
+    bool reuse;                     /**< start() was allowed to reuse an identical configuration */
+    uint32_t at_ms;                 /**< fake clock when the call happened */
 } fake_call_t;
 
 #define FAKE_MAX_GCALLS 128
@@ -67,6 +72,13 @@ typedef struct {
     bool failure_pending;           /**< take_failure() returns (failure_set, failure_reason) once */
     uint8_t failure_set;
     uint8_t failure_reason;
+    bool feedback;                  /**< take_done() is offered (ADV_COMPLETE feedback); set before fake_init*() */
+    uint8_t done_queue[64];         /**< lanes whose slot "completed", delivered by take_done() */
+    int done_head, done_tail;
+    int start_fail_data;            /**< start() fails (BLE error) for sets whose data[0] equals this while start_fail_count > 0; -1 = any */
+    int start_fail_count;
+    uint32_t due_ms[BC2_SHAPER_MAX_LANES];   /**< fake_advance(): when the slot of a lane completes, 0 = none */
+    int due_seen;                   /**< number of recorded calls already replayed by fake_advance() */
     /* IO fake */
     uint8_t out[FAKE_MAX_OUT];      /**< bytes written by the core */
     size_t out_len;
@@ -98,6 +110,22 @@ void fake_init_conns(fake_env_t *env, uint8_t max_conns);
 
 /** Same, but the core is built without a GATT adapter. */
 void fake_init_no_gatt(fake_env_t *env);
+
+/** Simulate the ADV_COMPLETE of a slot on @p lane (queued for take_done(); delivered at the next tick). */
+void fake_complete(fake_env_t *env, uint8_t lane);
+
+/** Send HELLO announcing protocol minor @p minor. */
+void fake_hello_minor(fake_env_t *env, uint8_t minor, uint16_t keepalive_ms);
+
+/**
+ * Advance the fake clock by @p ms in 5 ms ticks. If @p autocomplete is set every lane that was started with
+ * max_events completes after max_events * 20 ms (a well behaved controller).
+ */
+void fake_advance(fake_env_t *env, uint32_t ms, bool autocomplete);
+
+/** Send SET_STOP / SET_UPDATE for a set id. */
+void fake_stop(fake_env_t *env, uint8_t set_id);
+void fake_update(fake_env_t *env, uint8_t set_id, uint16_t mfr, const uint8_t *data, uint8_t len);
 
 /** Advance the fake clock to @p now_ms and run bc2_core_tick(). */
 void fake_tick(fake_env_t *env, uint32_t now_ms);

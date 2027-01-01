@@ -14,50 +14,25 @@
 #include <stdint.h>
 
 #include "bc2_gatt.h"
+#include "bc2_ble_ops.h"
+#include "bc2_shaper.h"
 #include "bc2_protocol.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/** Capacity of the set table (the BLE adapter reports the real, possibly smaller, maximum). */
-#define BC2_CORE_MAX_SETS 8u
+/**
+ * Capacity of the host-visible set table: the number of virtual sets (protocol 1.3). PONG active_mask is a u16,
+ * so 16 is exactly the protocol limit. The BLE adapter reports how many of them can advertise continuously.
+ */
+#define BC2_CORE_MAX_SETS 16u
 /** How long the ERROR LED state lasts after a failure or a parse error burst. */
 #define BC2_ERROR_DISPLAY_MS 2000u
 /** How long the BUTTON_STOP LED state lasts. */
 #define BC2_BUTTON_DISPLAY_MS 300u
 /** How long the white activity flash after a SET_UPDATE lasts. */
 #define BC2_ACTIVITY_FLASH_MS 60u
-
-/** Parameters of one advertising set as handed to the BLE adapter. */
-typedef struct {
-    uint8_t flags;            /**< SET_START flag byte (AD flags bit, PDU type) */
-    uint16_t interval;        /**< 0.625 ms units (min = max) */
-    int8_t tx_power;          /**< dBm or BC2_TX_POWER_MAX */
-    uint16_t mfr_id;          /**< manufacturer id (company identifier) */
-    uint8_t data_len;         /**< raw data bytes */
-    const uint8_t *data;      /**< raw data bytes (manufacturer specific payload) */
-    uint8_t chan_map;         /**< advertising channels (tuning, 1..7; 0 is treated as 7) */
-    uint16_t interval_spread; /**< interval_max = interval + spread, 0.625 ms units (tuning) */
-} bc2_set_params_t;
-
-/** BLE adapter operations (implemented by bc2_ble on the device, by a fake in the tests). */
-typedef struct {
-    void *ctx;                                                        /**< passed to every call */
-    bool (*ready)(void *ctx);                                         /**< host synced, sets can be started */
-    uint8_t (*max_sets)(void *ctx);                                   /**< number of usable sets */
-    void (*device_id)(void *ctx, uint8_t out[6]);                     /**< public MAC */
-    /** Start a set. On BC2_ERR_BLE_ERROR @p rc carries the NimBLE return code. */
-    bc2_status_t (*start)(void *ctx, uint8_t set_id, const bc2_set_params_t *p, int8_t *applied_tx,
-                          uint16_t *rc);
-    /** Replace the data of a running set. */
-    bc2_status_t (*update)(void *ctx, uint8_t set_id, uint16_t mfr_id, const uint8_t *data,
-                           uint8_t len, uint16_t *rc);
-    /** Stop a set; returns false if the controller may still be advertising. */
-    bool (*stop)(void *ctx, uint8_t set_id);
-    /** Fetch one asynchronous set failure (restart after connection failed etc.). */
-    bool (*take_failure)(void *ctx, uint8_t *set_id, uint8_t *reason);
-} bc2_ble_ops_t;
 
 /** I/O operations (USB write, time, emergency reset). */
 typedef struct {
@@ -114,6 +89,8 @@ typedef struct {
     uint16_t seen_parse_errors;    /**< parse error counter value already reported to the LED */
     bc2_tuning_t tuning;           /**< protocol 1.2 tuning values, defaults after HELLO */
     bc2_stats_t stats;             /**< protocol 1.2 counters, zeroed by HELLO */
+    uint8_t session_minor;         /**< protocol minor announced by the HELLO of the session (gates 1.3 behaviour) */
+    bc2_shaper_t shaper;           /**< virtual set scheduler (protocol 1.3), owns the lanes of the BLE adapter */
 } bc2_core_t;
 
 /**
@@ -129,10 +106,16 @@ void bc2_core_init(bc2_core_t *core, const bc2_ble_ops_t *ble, const bc2_gatt_op
 void bc2_core_on_bytes(bc2_core_t *core, const uint8_t *data, size_t len, uint32_t now_ms);
 
 /**
- * Periodic housekeeping (call every <= 20 ms, and whenever the GATT adapter signals an event):
+ * Periodic housekeeping (call every bc2_core_tick_period_ms(), and whenever the GATT adapter signals an event):
  * adapter events, GATT deadlines, keep-alive timeout, asynchronous set failures.
  */
 void bc2_core_tick(bc2_core_t *core, uint32_t now_ms);
+
+/**
+ * Recommended wait of the core task between two bc2_core_tick() calls: 5 ms while the shaper time-shares lanes
+ * (slot hand-over latency), 20 ms otherwise. The task also wakes up earlier when the BLE adapter signals a completion.
+ */
+uint32_t bc2_core_tick_period_ms(const bc2_core_t *core);
 
 /** Button short press: stop all sets, links and the scan immediately, keep the session, emit EVT_BUTTON. */
 void bc2_core_on_button(bc2_core_t *core, uint32_t now_ms);

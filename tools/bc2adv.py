@@ -9,6 +9,8 @@ small command line on top of it:
     hold    start one advertising set, keep it alive, stop it afterwards
     shell   interactive prompt with a background keep-alive
     bench   measure update round-trip time and device processing time
+    stats, tuning   protocol 1.2/1.3: firmware counters and volatile tuning values
+    shaper  protocol 1.3: start N virtual sets, update some, print the shaper counters
     fuzz    send garbage / truncated / corrupted frames between valid ones
     scan, connect, discover, read, write, write-cmd, notify, disconnect, gatt-status, failsafe,
     gatt-bench, gatt-shell, connspike   GATT central tests (protocol 1.1, docs/protocol.md 13+)
@@ -29,7 +31,7 @@ import time
 SOF = 0xB2
 MIN_LEN, MAX_LEN, MAX_PAYLOAD = 2, 62, 60
 FRAME_TIMEOUT_S = 0.2
-PROTO_MAJOR, PROTO_MINOR = 1, 2
+PROTO_MAJOR, PROTO_MINOR = 1, 3
 MAGIC = b"BC2ADV"
 USB_VID, USB_PID = 0x303A, 0x1001  # fixed identity of the ESP32-S3 USB Serial/JTAG peripheral
 
@@ -38,9 +40,14 @@ MSG_SET_START, MSG_SET_UPDATE, MSG_SET_STOP, MSG_STOP_ALL, MSG_GET_STATUS = 0x10
 MSG_ACK, MSG_HELLO_RSP, MSG_PONG, MSG_SET_STATUS_RSP = 0x80, 0x81, 0x82, 0x83
 # Protocol 1.2: statistics and tuning (docs/protocol.md section 20)
 MSG_GET_STATS, MSG_GET_TUNING, MSG_SET_TUNING, MSG_STATS_RSP = 0x20, 0x21, 0x22, 0xA2
-TUNE_KEYS = {"chan_map": 1, "interval_spread": 2, "update_mode": 3}
+# Protocol 1.3: shaper / virtual sets (docs/protocol.md sections 23-26); key 8 is read only
+TUNE_KEYS = {"chan_map": 1, "interval_spread": 2, "update_mode": 3, "shaper_mode": 4, "slot_events": 5,
+             "min_sends": 6, "max_age_ms": 7, "shaper_state": 8}
 STATS_FIELDS = ("uptime_ms", "frames_rx", "parse_errors", "set_starts", "set_updates", "ble_errors",
                 "update_us_last", "update_us_max", "update_us_total", "gatt_drops")
+# Appended by a 1.3 firmware (60 byte STATS_RSP) when the HELLO announced minor >= 3
+SHAPER_STATS_FIELDS = ("shaper_slots", "shaper_completes", "shaper_slot_timeouts", "shaper_gap_ms_max",
+                       "shaper_stop_late")
 MSG_EVT_SET_STOPPED, MSG_EVT_BUTTON, MSG_EVT_TIMEOUT = 0xE0, 0xE1, 0xE2
 # Protocol 1.1: scanning and GATT central
 (MSG_SCAN_START, MSG_SCAN_STOP, MSG_CONNECT, MSG_DISCONNECT, MSG_DISCOVER, MSG_READ, MSG_WRITE,
@@ -80,10 +87,13 @@ def stats_payload(reset=False):
 
 
 def parse_stats(payload):
-    """Decode a STATS_RSP payload (ten u32, see STATS_FIELDS) into a dict."""
-    if len(payload) < 4 * len(STATS_FIELDS):
+    """Decode a STATS_RSP payload (ten u32, see STATS_FIELDS; five more with protocol 1.3) into a dict."""
+    fields = STATS_FIELDS
+    if len(payload) >= 4 * (len(STATS_FIELDS) + len(SHAPER_STATS_FIELDS)):
+        fields = STATS_FIELDS + SHAPER_STATS_FIELDS
+    if len(payload) < 4 * len(fields):
         raise ValueError("STATS_RSP too short")
-    return dict(zip(STATS_FIELDS, struct.unpack("<%dI" % len(STATS_FIELDS), payload[:4 * len(STATS_FIELDS)])))
+    return dict(zip(fields, struct.unpack("<%dI" % len(fields), payload[:4 * len(fields)])))
 
 
 def tuning_payload(key, value=None):
@@ -354,6 +364,9 @@ def parse_hello_rsp(payload):
         struct.unpack_from("<5B", payload, 27) if len(payload) >= 32 else (0, 0, 0, 0, 0))
     caps.update({"gatt_flags": gatt_flags, "max_conns": max_conns, "max_value_len": max_value,
                  "max_scan_data": max_scan, "failsafe_slots": failsafe_slots})
+    # Protocol 1.3 appends the shaper block (only sent when the HELLO announced minor >= 3)
+    shaper_flags, max_virtual, physical = struct.unpack_from("<3B", payload, 32) if len(payload) >= 35 else (0, 0, 0)
+    caps.update({"shaper_flags": shaper_flags, "max_virtual_sets": max_virtual, "physical_sets": physical})
     return caps
 
 
@@ -572,10 +585,16 @@ def cmd_tuning(args):
     try:
         for name in ([args.key] if args.key else sorted(TUNE_KEYS, key=TUNE_KEYS.get)):
             value = None if args.value is None else int(args.value, 0)
-            if value is not None:
-                extra, _ = link.command(MSG_SET_TUNING, tuning_payload(name, value))
-            else:
-                extra, _ = link.command(MSG_GET_TUNING, tuning_payload(name))
+            try:
+                if value is not None:
+                    extra, _ = link.command(MSG_SET_TUNING, tuning_payload(name, value))
+                else:
+                    extra, _ = link.command(MSG_GET_TUNING, tuning_payload(name))
+            except DeviceError as exc:
+                if args.key or exc.status != 3:        # BAD_PARAM for a key an older firmware does not know
+                    raise
+                print("%-16s n/a (firmware too old)" % name)
+                continue
             print("%-16s %d" % (name, parse_tuning(extra)[1]))
     finally:
         link.close()
@@ -685,6 +704,61 @@ def cmd_bench(args):
         print("%d updates; round trip ms min/avg/max = %.2f/%.2f/%.2f; device us min/avg/max = %d/%d/%d" % (
             len(rtts), min(rtts), sum(rtts) / len(rtts), max(rtts),
             min(device_us), sum(device_us) // len(device_us), max(device_us)))
+
+
+def shaper_counters(link):
+    """Read the shaper counters (protocol 1.3 STATS_RSP) as a dict; raises DeviceError on older firmware."""
+    frame, _ = link.request(MSG_GET_STATS, stats_payload())
+    stats = parse_stats(frame.payload) if frame.type == MSG_STATS_RSP else {}
+    if "shaper_slots" not in stats:
+        raise DeviceError("firmware without protocol 1.3 (no shaper counters)")
+    return stats
+
+
+def cmd_shaper(args):
+    """Start N virtual sets, update some of them at a fixed rate and print the shaper counters.
+
+    Bench tool for protocol 1.3: with N above the physical set count the firmware time-shares the sets; the
+    counter deltas show slots, confirmed completions, deadline stops, the longest gap and late stops.
+    """
+    link, caps = open_link(args)
+    if args.sets > caps["max_sets"] and not caps.get("shaper_flags", 0) & 1:
+        link.close()
+        raise DeviceError("%d sets requested but the firmware has only %d physical sets and no virtual sets"
+                          % (args.sets, caps["max_sets"]))
+    stop_event = threading.Event()
+    threading.Thread(target=keepalive_loop, args=(link, caps, stop_event), daemon=True).start()
+    ids = list(range(args.first_id, args.first_id + args.sets))
+    updated = [i for i in ids if args.update_sets is None or i in args.update_sets]
+    try:
+        if args.mode is not None:
+            link.command(MSG_SET_TUNING, tuning_payload("shaper_mode", args.mode))
+        link.request(MSG_GET_STATS, stats_payload(True))              # zero the counters
+        for i in ids:
+            link.command(MSG_SET_START, set_start_payload(i, args.mfr, bytes([i] * 8), tx=args.tx))
+        print("%d sets started (ids %d..%d), shaper state %d" % (
+            len(ids), ids[0], ids[-1], parse_tuning(link.command(MSG_GET_TUNING, tuning_payload("shaper_state"))[0])[1]))
+        end = time.monotonic() + args.seconds
+        count = 0
+        while time.monotonic() < end:
+            t_next = time.monotonic() + 1.0 / max(args.rate, 0.1)
+            if updated and args.rate > 0:
+                sid = updated[count % len(updated)]
+                link.command(MSG_SET_UPDATE, set_update_payload(sid, args.mfr, bytes([sid, count & 0xFF] * 4)))
+                count += 1
+            time.sleep(max(0.0, t_next - time.monotonic()))
+        stats = shaper_counters(link)
+        print("%d updates sent" % count)
+        for key in SHAPER_STATS_FIELDS:
+            print("%-22s %d" % (key, stats[key]))
+        print("%-22s %d" % ("ble_errors", stats["ble_errors"]))
+    finally:
+        stop_event.set()
+        try:
+            link.command(MSG_STOP_ALL)
+        except DeviceError:
+            pass
+        link.close()
 
 
 def cmd_fuzz(args):
@@ -1217,6 +1291,18 @@ def build_parser():
     tuning.add_argument("key", nargs="?", choices=sorted(TUNE_KEYS), help="default: read all")
     tuning.add_argument("value", nargs="?", help="new value; omit to read")
     tuning.set_defaults(func=cmd_tuning)
+    shaper = sub.add_parser("shaper", help="protocol 1.3: start N virtual sets, update some, print the shaper counters")
+    shaper.add_argument("--sets", type=int, default=8, help="number of sets to start (up to 16)")
+    shaper.add_argument("--first-id", type=int, default=0)
+    shaper.add_argument("--mfr", type=parse_int, default=0xFFF0)
+    shaper.add_argument("--tx", type=int, default=127)
+    shaper.add_argument("--rate", type=float, default=20.0, help="SET_UPDATE per second (0 = none), round robin")
+    shaper.add_argument("--update-sets", type=lambda t: [int(x) for x in t.split(",")], default=None,
+                        help="comma separated ids that get updates (default: all)")
+    shaper.add_argument("--mode", type=int, choices=(0, 1, 2), default=None,
+                        help="SHAPER_MODE tuning: 0 off, 1 automatic, 2 always shaped (bench)")
+    shaper.add_argument("--seconds", type=float, default=10.0)
+    shaper.set_defaults(func=cmd_shaper)
     sub.add_parser("shell").set_defaults(func=cmd_shell)
     bench = sub.add_parser("bench")
     bench.add_argument("--set", type=int, default=0)
