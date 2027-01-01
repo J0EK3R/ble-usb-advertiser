@@ -1,21 +1,25 @@
-# BC2 USB BLE Advertiser - Serial Protocol 1.2
+# BC2 USB BLE Advertiser - Serial Protocol 1.3
 
 This document is the contract between the stick firmware and the BrickController2 (BC2) host
 implementation. Protocol **1.0** (sections 1-12) covers advertising, protocol **1.1** (sections 13-19)
 adds the BLE scanner and GATT central (connect, discover, read, write, subscribe). 1.1 is purely
 additive: a 1.0 host works unchanged. **Protocol 1.1 is frozen**: task 010 (BC2 side) is implemented
 against this document. Protocol **1.2** (sections 20-22) adds statistics and volatile tuning values for
-measuring and optimising the radio behaviour; it is additive as well.
+measuring and optimising the radio behaviour; it is additive as well. Protocol **1.3** (sections 23-26)
+adds virtual sets: up to 16 `set_id`s are time-shared over the 5 physical advertising instances by an
+advertising shaper in the firmware; it is additive too and invisible to hosts that do not announce 1.3.
 
 The reference implementations are `components/bc2_protocol` (C) and `tools/bc2adv.py` (Python); both
-are tested against the golden vectors in sections 10 and 18.
+are tested against the golden vectors in sections 10, 18, 21 and 26.
 
 Contents: 1 Transport, 2 Frame format, 3 Message types, 4 Requests, 5 Responses and events,
 6 Status codes, 7 Safety behaviour, 8 Version policy, 9 Host port settings and detection,
 10 Golden vectors, 11 Notes for the BC2 host implementation (advertising), 12 Verified telegram sizes,
 13 GATT overview and capabilities, 14 GATT requests, 15 GATT responses, 16 GATT events,
 17 Flow control, safety and radio scheduling, 18 Golden vectors 1.1, 19 Notes for the BC2 host
-implementation (GATT), 20 Statistics and tuning (1.2), 21 Golden vectors 1.2, 22 Notes for hosts (1.2).
+implementation (GATT), 20 Statistics and tuning (1.2), 21 Golden vectors 1.2, 22 Notes for hosts (1.2),
+23 Virtual sets and the shaper (1.3), 24 Behavioural rules (1.3), 25 Shaper tuning and statistics (1.3),
+26 Golden vectors 1.3 and notes for hosts.
 
 ## 1. Transport
 
@@ -69,6 +73,7 @@ A frame with a bad CRC is never answered (its SEQ cannot be trusted).
 | 0x13 | STOP_ALL | H->D | Stop all sets. |
 | 0x14 | GET_STATUS | H->D | Query the device summary or one set. |
 | 0x20-0x22 | GET_STATS, GET_TUNING, SET_TUNING | H->D | Protocol 1.2: counters and tuning (section 20). |
+| 0x23 | GET_DIAG | H->D | Firmware 0.4.1 (additive to 1.3): adapter diagnostics (section 27). |
 | 0x30-0x3A | SCAN_START ... SET_FAILSAFE | H->D | Protocol 1.1: scanner and GATT central requests (section 14). |
 | 0x80 | ACK | D->H | Generic response (original type, status, optional extra bytes). |
 | 0x81 | HELLO_RSP | D->H | Capabilities. |
@@ -76,6 +81,7 @@ A frame with a bad CRC is never answered (its SEQ cannot be trusted).
 | 0x83 | SET_STATUS_RSP | D->H | Response to GET_STATUS(set_id). |
 | 0xA0-0xA1 | READ_RSP, GATT_STATUS_RSP | D->H | Protocol 1.1 responses (section 15). |
 | 0xA2 | STATS_RSP | D->H | Protocol 1.2 response to GET_STATS (section 20). |
+| 0xA3 | DIAG_RSP | D->H | Firmware 0.4.1 response to GET_DIAG (section 27). |
 | 0xC0-0xC8 | EVT_NOTIFY ... EVT_DROPPED | D->H | Protocol 1.1 asynchronous events (section 16). |
 | 0xE0 | EVT_SET_STOPPED | D->H | A set ended without a host request. |
 | 0xE1 | EVT_BUTTON | D->H | Button pressed, all sets were stopped. |
@@ -92,12 +98,14 @@ what is supported.
 | Range | Direction | Use |
 |-------|-----------|-----|
 | 0x20 - 0x22 | H->D | **protocol 1.2: GET_STATS, GET_TUNING, SET_TUNING (section 20)** |
-| 0x23 - 0x2F | H->D | reserved: future advertising / device management requests |
+| 0x23 | H->D | **firmware 0.4.1: GET_DIAG (section 27)** |
+| 0x24 - 0x2F | H->D | reserved: future advertising / device management requests |
 | 0x30 - 0x3A | H->D | **protocol 1.1: scanner and GATT central requests (section 14)** |
 | 0x3B - 0x4F | H->D | reserved: further GATT requests |
 | 0xA0 - 0xA1 | D->H | **protocol 1.1: responses to GATT requests (section 15)** |
 | 0xA2 | D->H | **protocol 1.2: STATS_RSP (section 20)** |
-| 0xA3 - 0xBF | D->H | reserved |
+| 0xA3 | D->H | **firmware 0.4.1: DIAG_RSP (section 27)** |
+| 0xA4 - 0xBF | D->H | reserved |
 | 0xC0 - 0xC8 | D->H | **protocol 1.1: asynchronous GATT events (section 16)** |
 | 0xC9 - 0xDF | D->H | reserved |
 | 0xE3 - 0xEF | D->H | future device events |
@@ -125,7 +133,9 @@ Resets the keep-alive timer (any valid frame does; PING is the cheapest). Respon
 
 ### SET_START (0x10) - `set_id u8, flags u8, interval u16, tx_power i8, mfr_id u16, data_len u8, data[data_len]`
 
-- `set_id`: 0 .. `max_sets`-1 (host chosen, maps 1:1 to a NimBLE advertising instance).
+- `set_id`: 0 .. `max_sets`-1 (host chosen). Up to `max_sets` sets advertise continuously, each on its own NimBLE
+  advertising instance. A host that announced `proto_minor >= 3` in HELLO may use ids up to `max_virtual_sets`-1
+  (16 sets); the firmware then time-shares them (section 23). Other hosts get `BAD_PARAM` for ids >= `max_sets`.
 - `flags`: bit 0 = add the AD flags field `02 01 06` (default 1, like Android);
   bits 1-2 = PDU type: 0 = ADV_IND (connectable + scannable, default), 1 = ADV_SCAN_IND,
   2 = ADV_NONCONN_IND, 3 = reserved (BAD_PARAM); bits 3-7 reserved, must be 0.
@@ -155,7 +165,9 @@ Resets the keep-alive timer (any valid frame does; PING is the cheapest). Respon
 
 ### SET_STOP (0x12) - `set_id u8`
 
-Stops the set and frees the slot. `SET_NOT_FOUND` if not running. Response `ACK`.
+Stops the set and frees the slot. `SET_NOT_FOUND` if not running. Response `ACK`. While the shaper shares
+the advertising instances (section 23) the stop is deferred: the host sees the set as stopped at once, the
+firmware still sends the last data for a short time (section 24).
 
 ### STOP_ALL (0x13) - empty
 
@@ -169,7 +181,8 @@ Stops all sets. Always `OK`. Response `ACK`.
 
 **ACK (0x80)**: `orig_type u8, status u8, extra[0..]` (extra defined per request above, otherwise empty).
 
-**HELLO_RSP (0x81)**, 32 bytes (27 bytes in protocol 1.0; the bytes 27..31 are described in section 13.1):
+**HELLO_RSP (0x81)**, 32 bytes (27 bytes in protocol 1.0; the bytes 27..31 are described in section 13.1).
+For a host that announced `proto_minor >= 3` it has 35 bytes (bytes 32..34, section 23.1):
 
 | Offset | Field |
 |--------|-------|
@@ -185,6 +198,7 @@ Stops all sets. Always `OK`. Response `ACK`.
 | 19..20 | keepalive_ms (u16, effective) |
 | 21..26 | device_id: Bluetooth MAC, display order |
 | 27..31 | GATT capability block (protocol 1.1, section 13.1) |
+| 32..34 | shaper block (protocol 1.3, only if the HELLO announced minor >= 3, section 23.1) |
 
 On version mismatch the device sends `ACK(HELLO, VERSION_UNSUPPORTED)` instead. The magic lets a host
 identify this firmware on any COM port.
@@ -208,7 +222,7 @@ Hosts must ignore unknown trailing bytes in responses and unknown event types.
 | 0 | OK | |
 | 1 | UNKNOWN_CMD | TYPE not implemented (includes reserved ranges, section 3.1; also 1.1 types on a 1.0 firmware) |
 | 2 | BAD_LENGTH | payload length does not match the request layout |
-| 3 | BAD_PARAM | value out of range / reserved bits set / set_id >= max_sets |
+| 3 | BAD_PARAM | value out of range / reserved bits set / set_id >= max_sets (>= max_virtual_sets for a 1.3 host) |
 | 4 | NO_SESSION | HELLO required first (also after a keep-alive timeout) |
 | 5 | VERSION_UNSUPPORTED | proto_major mismatch |
 | 6 | ALREADY_RUNNING | SET_START on an active id |
@@ -303,9 +317,13 @@ AD data example for the SET_START above (flags bit set):
   enum values: Low 160 (100 ms), Medium 400 (250 ms), High 1600 (1 s). The receiver only sees new data
   once per interval, so `Min` gives the best responsiveness.
 - **TX power**: BC2 always uses `TxPowerLevel.Max` -> `127`.
-- **Payload layout**: send the Android layout (flags bit 0 set, raw data = encrypted RF payload from
-  `CryptTools.GetRfPayload` without the Windows 3 byte offset, see section 12) so the toys see the same
-  bytes as from an Android phone.
+- **Payload layout**: the host chooses `add_flags` per device kind (details and table in section 12).
+  `add_flags = 0`: AD structure only, the manufacturer data starts at PDU byte 12, exactly like a Linux kernel
+  advertiser; `add_flags = 1`: the stick prepends `02 01 06` and the data starts at PDU byte 15. The whitened
+  telegrams of MouldKing, JieStar, PowerBox and CaDA Rev1 are whitened for byte 12 (i.e. for "no flags") and are only
+  decoded by the hubs with `add_flags = 0` (hardware finding, tasks 237/234: with flags the hubs ignore the
+  telegram); CaDA Rev2 keeps `add_flags = 1`. `max_data_len_no_flags` (27) is therefore the limit used for those
+  kinds. A change of kind on a running set needs stop + start (the flags are fixed per start).
 - **Default PDU**: ADV_IND (flags bits 1-2 = 0), like Android's connectable + scannable legacy set. Which
   PDU type the toys accept is verified on hardware (docs/verification.md).
 - **Sets**: at most `max_sets` (5) sets run concurrently; several BC2 devices need several set ids.
@@ -327,14 +345,22 @@ Android platform services (the layout the stick reproduces):
 | CaDA V1 race car | 0xC200 | 16 bytes | 3 | **24** bytes (exactly 3+3+16+2, no padding) | `CaDAPlatformService` (24) |
 | CaDA V2 race car (Rev2 encoder) | 0xC200 | 16 bytes, sent unencrypted | - | **16** bytes | `ICaDAPlatformService.TryGetRfPayloadV2` |
 
-Result: the maximum is **24 raw bytes**, reached by MK/JieStar (padding) and CaDA V1 (exact). That is
-exactly `max_data_len_with_flags` (24), so every known device fits with the AD flags field enabled and the
-full legacy PDU is used (3 + 4 + 24 = 31 bytes). No device needs the 27 byte no-flags mode.
+Result: the maximum is **24 raw bytes**, reached by MK/JieStar (padding) and CaDA V1 (exact). A raw payload in
+the Android layout (<= 24 bytes) therefore fits both modes, but the whitening depends on the position of the data in
+the PDU, so the mode is part of the telegram and must be chosen per device kind:
 
-Windows (WinUI) services use `PayloadLength = 24 + 3` (26 for PowerBox): they prepend 3 dummy bytes so that
-the payload sits at the same offset as on Android, because the Windows publisher cannot add the flags
-field. That is 27 bytes, which would fit only with flags bit 0 cleared. The stick can add the flags field
-itself, so task 008 must **not** use the Windows 3 byte offset but send the Android layout (<= 24 bytes).
+| Kind | `add_flags` | Manufacturer data at PDU byte |
+|------|-------------|-------------------------------|
+| MouldKing (MK3, MK3.8, MK4, MK5, MK6) | 0 | 12 |
+| JieStar (SCM4, SCM8) | 0 | 12 |
+| PowerBox (A series, M battery) | 0 | 12 |
+| CaDA V1 race car | 0 | 12 |
+| CaDA V2 race car (Rev2 encoder) | 1 | 15 (`02 01 06` in front) |
+
+History: Windows (WinUI) services use `PayloadLength = 24 + 3` (26 for PowerBox): they prepend 3 dummy bytes
+because the Windows publisher cannot add the flags field itself, so WinUI has its own normaliser and effectively
+`flags = 1`. That layout is 27 bytes and is not what the stick sends: a host talking to the stick sends the
+Android layout (<= 24 bytes) and selects `add_flags` as in the table.
 The iOS services use 26 bytes (20 for PowerBox) for a different on-air layout; they are not relevant for
 the stick.
 
@@ -539,7 +565,8 @@ specific); SET_FAILSAFE is the mechanism to improve that.
 
 ### 17.4 Radio scheduling
 
-The controller time-slices scan, advertising (up to 5 sets at 20 ms) and the connection events itself. The
+The controller time-slices scan, advertising (up to 5 sets at 20 ms) and the connection events itself. With more than 5
+advertising sets the shaper (section 23) hands the 5 instances over between the sets. The
 defaults leave airtime: scan 100 ms interval / 50 ms window, connection interval 11.25..15 ms. BC2 should scan only
 while its scan page is open. Connect attempts are serialised (section 14, CONNECT).
 
@@ -672,3 +699,227 @@ The frames were produced with `tools/bc2adv.py` from hand-written payloads and a
 - Change one tuning value per experiment and re-start the sets afterwards (keys 1 and 2 apply to new sets).
   Because everything is volatile a reflash is never needed to go back: send HELLO.
 - A host that reconnects (HELLO) must apply its tuning values again.
+
+# Protocol 1.3: virtual sets and the shaper
+
+## 23. Virtual sets and the shaper (1.3)
+
+BC2 could so far advertise to at most `max_sets` (5) devices at once, because every set needs its own advertising
+instance in the controller. Protocol 1.3 lets the host use up to 16 `set_id`s ("virtual sets"). The firmware
+time-shares them over the 5 physical instances ("lanes"): each lane advertises one virtual set for a short **slot**
+(by default 2 advertising events of 20 ms, about 40 ms), then the next waiting set takes over. A receiver therefore
+sees each set every `ceil(active / 5) * slot` ms (16 sets: about 130-170 ms) instead of continuously.
+
+- **Direct mode** (up to 5 running sets, the normal case): every set owns a lane and advertises continuously. The
+  adapter calls, the on-air behaviour and all responses are exactly those of protocol 1.0-1.2.
+- **Shaped mode**: starts when a SET_START finds no free lane (or with tuning SHAPER_MODE = 2, section 25) and ends
+  when at most 5 sets run, no stop is pending and 500 ms have passed since the last change (hysteresis, no flapping
+  between 5 and 6 sets). A slot always uses a 20 ms advertising interval; flags, TX power and channel map are kept.
+- **Real send feedback**: a slot is started with an event limit and the controller reports when the events were
+  really transmitted. Only confirmed slots count as "sent". Every new value (SET_START, SET_UPDATE, a pending stop)
+  is sent until at least `MIN_SENDS` (default 3) events are confirmed, so with the defaults a new value is on air
+  4 times (two slots). If no confirmation arrives within `events * 30 ms + 25 ms` the firmware stops the lane itself
+  (counter `shaper_slot_timeouts`), so a lost event can never leave a telegram on air.
+- **Priority**: (3) a pending stop that is not yet confirmed, (2) a set with a new value or one that was not served for
+  `MAX_AGE_MS` (default 400 ms), (1) all others. Inside a class the set served longest ago goes first (ties: the id after
+  the one served last). With all sets changing the result is a plain round robin.
+
+### 23.1 HELLO_RSP extension (payload 35 bytes instead of 32)
+
+Sent only if the HELLO announced `proto_minor >= 3`; every other host receives the 32 bytes of 1.1/1.2.
+
+| Offset | Field |
+|--------|-------|
+| 32 | `shaper_flags` u8: bit0 = virtual sets supported (ids up to `max_virtual_sets`-1 are accepted after a 1.3 HELLO), bit1 = send feedback (real completion events) available. 0 on firmware without shaper |
+| 33 | `max_virtual_sets` u8 (16) |
+| 34 | `physical_sets` u8 (5, always equal to `max_sets` at offset 12) |
+
+`max_sets` (offset 12) stays the number of sets that run **continuously**; hosts that do not know 1.3 never
+exceed it. A host that wants more devices checks `proto_minor >= 3` and `shaper_flags & 1` and then uses ids up to
+`max_virtual_sets - 1`. The reported `proto_minor` is 3 for every host.
+
+## 24. Behavioural rules (1.3)
+
+- All ids below `max_virtual_sets` are valid after a 1.3 HELLO; ids >= `max_sets` answer `BAD_PARAM` after a HELLO
+  with minor < 3. `ALREADY_RUNNING`, `SET_NOT_FOUND`, PONG `active_mask` (16 bits are used now) and GET_STATUS describe
+  the **host view**: a set whose stop is still being flushed is "not running".
+- **SET_START while shaped**: acknowledged with `OK` at once, `extra` = the TX power the controller applied at the last real
+  start (the requested value if none happened yet). No BLE call can fail synchronously then; if the starts of one set
+  fail three times in a row the set is dropped with `EVT_SET_STOPPED(set_id, 1)`. A SET_START on an id whose stop is
+  still being flushed replaces that entry.
+- **SET_UPDATE while shaped**: the new data is stored; if the set is on air right now it is also changed in place. The
+  set is served with priority and has to be confirmed `MIN_SENDS` events again. Tuning `UPDATE_MODE` = 1 applies to direct mode only.
+- **Deferred stop** (shaped mode only; in direct mode SET_STOP stays immediate): after the ACK the last data of
+  the set (the stop telegram of a BC2 device) is still sent until it was confirmed `MIN_SENDS` events, at most
+  `STOP_FLUSH_MAX_MS` = 1000 ms; then the set disappears (counter `shaper_stop_late` if the time ran out).
+- **Safety is unchanged and immediate in both modes**: keep-alive timeout, button, HELLO, STOP_ALL and internal failures
+  (also while the BLE controller is being reset, section 27) stop every lane at once (a failed stop is retried once, then the chip is reset, section 7) and clear all sets
+  **including pending stops** (silence beats delivery). Keep-alive and the GATT safety stop are not touched by the shaper.
+- **Lane back-off and circuit breaker** (firmware 0.4.1): when a slot or direct start the scheduler makes on a lane fails,
+  the scheduler leaves that lane alone for 100 ms (at most 10 counted `ble_errors` per second and lane). Eight failed
+  starts in a row on one lane request a chip reset, exactly like a stop that failed twice: the host sees the port
+  disappear and reconnects. This guarantees that an endless error state of the controller or host stack cannot persist.
+  Host initiated starts (direct mode) are not part of it: they are answered with `BLE_ERROR`. Since firmware 0.4.3 the chip is
+  also reset after 12 failed scheduler starts in a row on all lanes together (a fault that hits every lane at once).
+  **Reset loop guard**: the number of consecutive breaker resets is kept in RTC memory (survives the software reset,
+  cleared by a power-on and after 10 minutes of stable uptime). After 3 consecutive breaker resets the breaker does not
+  reset the chip any more: the stick stays up, the failing lane stays backed off, failing sets are dropped as usual
+  (`EVT_SET_STOPPED`), and GET_DIAG shows `breaker_suspended` = 1 and `breaker_resets` = 3 (section 27). HELLO_RSP
+  is unchanged (protocol 1.3 compatibility); the other safety resets (a stop that failed twice) are not limited.
+- A set that is waiting for a slot is not on air; a connect request on a connectable slot ends the slot like it ends a
+  direct set (the stick never accepts connections).
+
+## 25. Shaper tuning and statistics (1.3)
+
+New SET_TUNING / GET_TUNING keys (same ACK layout as 1.2, volatile, HELLO restores the defaults, applied at the next
+scheduling decision):
+
+| Key | Name | Range (default) | Effect |
+|-----|------|-----------------|--------|
+| 4 | SHAPER_MODE | 0..2 (1) | 0 = off (a SET_START without a free lane answers `NO_RESOURCES`), 1 = automatic (shape only above 5 active sets), 2 = always shaped (bench tests with few devices) |
+| 5 | SLOT_EVENTS | 1..8 (2) | advertising events per slot |
+| 6 | MIN_SENDS | 1..16 (3) | events every new value must be confirmed on air |
+| 7 | MAX_AGE_MS | 50..5000 (400) | an unchanged set not served for this long gets priority 2 |
+| 8 | SHAPER_STATE | read only | 0 = direct, 1 = shaped; SET_TUNING on it answers `BAD_PARAM` |
+| 9 | BENCH_CTRL_RESET | trigger, 0..1 | **Firmware 0.4.3, bench hook.** `SET_TUNING(9, 1)` resets the BLE controller at once (see section 27: all advertising, GATT links and the scan end, the sets restart after the sync), `SET_TUNING(9, 0)` does nothing. Answers `ACK(OK, 9, value)`; `BUSY` if no reset could start (host not synced, a reset already running); other values `BAD_PARAM`. `GET_TUNING(9)` always reads 0. Nothing is stored, so HELLO has nothing to restore; the hook is off unless a host sends it and is not rate limited. A firmware before 0.4.3 answers `BAD_PARAM` (unknown key). |
+
+Key 9 is additive: protocol minor stays 1.3, like keys 4 - 8 it is accepted whatever minor the HELLO announced, and an existing host never sends it, so nothing changes for it. `bc2adv ctrl-reset [--count N --interval S]` sends it and prints `ctrl_resets` before and after.
+
+**STATS_RSP** has 60 bytes instead of 40 for a host that announced minor >= 3 (60 + TYPE + SEQ = LEN 62, the
+frame maximum). Five more `u32` follow `gatt_drops` (zeroed by HELLO and `GET_STATS reset = 1`):
+
+| Offset | Field | Meaning |
+|--------|-------|---------|
+| 40 | shaper_slots | slots started |
+| 44 | shaper_completes | slots confirmed by a completion event |
+| 48 | shaper_slot_timeouts | slots stopped by the firmware because no completion arrived in time |
+| 52 | shaper_gap_ms_max | longest time a running set waited between two slots (shaped mode only) |
+| 56 | shaper_stop_late | pending stops dropped after 1000 ms without full confirmation (the number to watch) |
+
+`shaper_slots - shaper_completes` is at most the number of lanes in flight plus `shaper_slot_timeouts`.
+
+## 26. Golden vectors 1.3 and notes for hosts
+
+Produced with `tools/bc2adv.py` and checked byte-exact by `test/host/test_tuning.c` (`test_golden_13`) and
+`tools/tests/test_shaper_framing.py`. The ACK for SET_START seq 32 follows a real start that taught the applied TX power (9 dBm).
+
+| Frame | Bytes |
+|-------|-------|
+| HELLO seq 28, proto 1.3, keep-alive 1000 | `B2 06 01 1C 01 03 E8 03 A6 1C` |
+| HELLO_RSP seq 28: proto 1.3, fw 0.4.4, 5 sets, 24/27, interval 32..16384, keep-alive 1000, id 24:0A:BC:11:22:33, GATT block `07 04 38 1F 04`, shaper block `03 10 05` (35 bytes) | `B2 25 81 1C 42 43 32 41 44 56 00 01 03 00 04 04 05 18 1B 20 00 00 40 E8 03 24 0A BC 11 22 33 07 04 38 1F 04 03 10 05 E4 F6` |
+| SET_TUNING seq 29, SHAPER_MODE = 2 | `B2 07 22 1D 04 02 00 00 00 9A C8` |
+| SET_TUNING seq 30, MIN_SENDS = 5 | `B2 07 22 1E 06 05 00 00 00 D4 13` |
+| GET_TUNING seq 31, SHAPER_STATE | `B2 03 21 1F 08 AF 3C` |
+| ACK seq 31 for GET_TUNING: OK, key 8, value 1 | `B2 09 80 1F 21 00 08 01 00 00 00 FD 3D` |
+| SET_START seq 32: set 7, flags 0x01, interval 32, tx 127, mfr 0xFFF0, data 01..08 | `B2 12 10 20 07 01 20 00 7F F0 FF 08 01 02 03 04 05 06 07 08 4E 2D` |
+| ACK seq 32 for SET_START: OK, applied tx 9 (shaped) | `B2 05 80 20 10 00 09 C5 8A` |
+| SET_STOP seq 33, set 7 | `B2 03 12 21 07 2F 77` |
+| STATS_RSP seq 34 (60 bytes): the values of section 21 plus slots 4800, completes 4790, timeouts 3, gap max 160 ms, stop_late 0 | `B2 3E A2 22 C0 D4 01 00 88 13 00 00 02 00 00 00 03 00 00 00 C0 12 00 00 01 00 00 00 62 02 00 00 BA 04 00 00 80 AD 2C 00 00 00 00 00 C0 12 00 00 B6 12 00 00 03 00 00 00 A0 00 00 00 00 00 00 00 62 02` |
+
+Notes for hosts (1.3):
+
+- Announce minor 3 in HELLO and read `shaper_flags`, `max_virtual_sets` from HELLO_RSP; use ids up to
+  `max_virtual_sets - 1` only if `shaper_flags & 1`. Old firmware answers a 1.3 HELLO with 32 bytes: keep using `max_sets`.
+- Use the lowest free id (BC2 does): up to 5 devices then stay in direct mode with the old latency and no time sharing.
+- Keep the 250 ms PING and treat `EVT_SET_STOPPED` as before. Do not re-send an unchanged value to "refresh" a device: the
+  shaper already repeats waiting sets every `MAX_AGE_MS`.
+- Whether a given toy hub follows telegrams that arrive in 40 ms slots with a gap of 100-200 ms in between is a hardware
+  question (it works with the bench hubs on Android and the Raspberry Pi); check `shaper_stop_late` and the slot gap counters.
+- `add_flags` rule: the host selects it per device kind (sections 11 and 12); whitened MouldKing, JieStar, PowerBox and CaDA Rev1 telegrams need `add_flags = 0`, CaDA Rev2 needs 1.
+
+## 27. Diagnostics: GET_DIAG (firmware 0.4.1, additive to 1.3)
+
+`ble_errors` of STATS_RSP only says that something failed. GET_DIAG tells which NimBLE call failed with which return
+code. STATS_RSP is already at the 60 byte frame maximum, so the diagnostics have their own request pair; protocol
+version stays 1.3. A firmware older than 0.4.1 answers `ACK(GET_DIAG, UNKNOWN_CMD)`, a 0.4.1 firmware answers before
+`HELLO` with `NO_SESSION` like every request. The counters run from power-up (HELLO and `GET_STATS reset` do not clear them).
+
+**GET_DIAG (0x23)**: empty payload (`BAD_LENGTH` otherwise). **DIAG_RSP (0xA3)**, 60 bytes since firmware 0.4.2 (a host reads at least the first 45; 0.4.1 sent 47, an earlier 0.4.1 build 45; fields beyond the received length count as 0), little endian:
+
+| Offset | Size | Field | Meaning |
+|--------|------|-------|---------|
+| 0 | 1 | last_op | operation of the last failed adapter call (table below, 0 = none yet) |
+| 1 | 1 | last_lane | lane of that call |
+| 2 | 2 | last_rc | its NimBLE return code (0x200 + x = HCI error x of the controller) |
+| 4 | 3 x 5 | top[3] | the three most frequent failures: `op u8, rc u16, count u16` (count 0 = unused) |
+| 19 | 2 | stale_events | completions that belonged to a run that was already stopped (ignored) |
+| 21 | 2 | heals | repairs of a lane whose NimBLE state had gone out of step (stale event, ghost instance) |
+| 23 | 1 | mbuf_free_min | lowest number of free NimBLE mbufs seen when building advertising data (255 = never sampled) |
+| 24 | 2 | mbuf_alloc_fail | advertising data that could not be built for lack of an mbuf |
+| 26 | 1 | connections | open links of connectable sets right now |
+| 27 | 2 | lane_resets | chip resets requested by the lane circuit breaker (section 24; it is 0 after every reboot) |
+| 29 | 16 | lane_fail[16] | failed scheduler / direct starts per lane, saturating at 255 |
+| 45 | 1 | breaker_resets | consecutive chip resets of the circuit breaker, kept in RTC memory across the reset (0 after power-on and after 10 min stable uptime) |
+| 46 | 1 | breaker_suspended | 1 = the breaker wanted to reset again but the reset loop guard refused (until the next reboot) |
+| 47 | 1 | reset_reason | firmware 0.4.2: `esp_reset_reason()` of the last boot (1 power-on, 3 software, 4 panic, 6 task watchdog, 9 brownout ...) |
+| 48 | 2 | boot_count | firmware 0.4.2: boots since power-on (RTC memory, so a software reset or crash counts, a power-on starts at 1) |
+| 50 | 2 | transient | firmware 0.4.2: adapter calls that hit a momentary memory shortage (HCI error 0x07, host ENOMEM) and were retried: a whole start (retried once) or a `set_data` (retried with the pause ladder below); a retry that works is not a `ble_error`. A start whose `set_data` used its ladder and then failed can count twice |
+| 52 | 2 | ctrl_resets | firmware 0.4.2: BLE controller resets the adapter performed because HCI 0x07 became persistent (see below), since 0.4.3 also those of the bench hook (tuning key 9) |
+| 54 | 2 | heap_free_kb | firmware 0.4.2: free heap in KiB now |
+| 56 | 4 | heap_min | firmware 0.4.2: lowest free heap since boot |
+
+**Transient memory errors (0.4.2, completed in 0.4.3).** The controller answers a configure / set_data burst with HCI error 0x07
+(rc 519 = 0x200 + 7) when it cannot get the memory at that moment. Two retry levels exist. First, `set_data` (in a start, an
+in-place update and the update fallback) is retried up to 5 times with growing pauses of 1, 2, 4, 8 and 16 ms. Pauses below
+5 ms busy-wait (1 + 2 + 4 = 7 ms); the 8 ms and the 16 ms rung sleep, and with the 100 Hz FreeRTOS tick (10 ms) both are one
+tick that ends at the next tick edge (0 - 10 ms). The whole ladder therefore takes **about 27 ms at most**, not 31 ms (the
+0.4.2 text said 31). Slot lanes of the shaper do not retry an in-place update (the next slot carries the new data). Second, a
+start that fails with such an error is retried once as a whole: the adapter removes the instance, waits one tick (0 - 10 ms) and
+configures it once more from scratch (never through the reuse path). Only if that retry fails too the start counts as an error
+of the lane (`ble_errors`, back-off, circuit breaker as before). The first failure stays visible in the "most frequent
+failures" list. A start whose `set_data` used its ladder and then failed counts twice in `transient`.
+
+**Controller reset (0.4.2, rewritten in 0.4.3).** The bench showed that the controller can also degrade for good after minutes of clean
+running (a large share of all `set_data` calls then fails, `stop_all` does not help). When the ladder is used up, or 16 of the
+last 64 `set_data` calls hit HCI 0x07, the adapter resets the controller through the host (HCI Reset, `ctrl_resets` counts it).
+The reset runs in the NimBLE host task and is **asynchronous**: every instance vanishes, GATT links and the scan end like after
+any controller reset, and until the host has synced again (normally a few ms) the adapter transmits nothing.
+
+- *No error while it runs.* A start or update that meets the reset window is answered internally with "resetting" (rc 0xFFFE, never
+  sent to a host). It is not a `ble_error`, not a lane failure for the circuit breaker, not a `fail_streak` of a virtual set and
+  it is not retried by waiting: the core task also serves USB requests, stops and the keep-alive, so it never sleeps for the sync.
+  The shaper keeps the set and asks again at its next round; the adapter wakes the core task when the sync is back. A reset
+  that took part of a slot does not count against the set either.
+- *A sync that arrives while a start is refused (0.4.4).* The refusal first sees "not synced" and then decides between 0xFFFE and
+  0xFFFF. The host task can deliver the sync in between (another core, or preemption). 0.4.3 then looked at a finished reset,
+  found no window and answered 0xFFFF: one `ble_error` per rare coincidence (bench: 2 in about 55 resets with 8 sets or more).
+  Since 0.4.4 the state is read once under one lock; a sync that came back after a reset of ours answers 0xFFFE (the shaper asks
+  again). Not synced without a window (no reset of ours, or longer than 1 s) still answers 0xFFFF.
+- *Endless not-synced state.* If the sync has not come back after **1 s**, the window is over: starts now fail as "not synced"
+  (rc 0xFFFF, visible as the last failure of GET_DIAG), count as `ble_errors` and in the lane breaker, sets are dropped after
+  three failures like for any other error, and a stop of a lane then reports "may still advertise", which makes the core reset the
+  chip. Independently, 12 failed scheduler starts in a row on all lanes together (no start worked in between) request a chip
+  reset through the circuit breaker (same reset loop guard as before), so the fault cannot persist in shaped mode (6 or more
+  sets). In direct mode (up to 5 sets) this does not help for a host that never syncs again: every set is dropped after its first
+  failed start, so at most 5 failures are counted, later SET_STARTs fail without being counted, and the stick stays up and
+  unsynced, answering every start with `BLE_ERROR` / 0xFFFF. Only the stop of a still running set then resets the chip.
+- *Stops win.* SET_STOP, STOP_ALL, HELLO, the keep-alive timeout and the button work inside the window like outside: the stop
+  needs no NimBLE call (the HCI reset ends all advertising), the set is removed from the shaper, and nothing is started
+  before the sync. A stop inside the window is trusted without proof for up to the 1 s limit: if the HCI reset hangs, the radio
+  may stay on for that second although the stop was ACKed; after the limit a stop reports "may still advertise" and the chip is reset. A set that was waiting for the sync is simply forgotten. In shaped mode a SET_STOP still flushes the last
+  data of the set with the normal rules (`STOP_FLUSH_MAX_MS`), STOP_ALL, HELLO, keep-alive and button drop pending stops.
+- *Direct mode (up to 5 sets): the firmware restarts the sets itself* (0.4.2 sent `EVT_SET_STOPPED(1)` for each of them, and
+  a host restarted a set only once and otherwise with the next changed value). The parameters and the newest data of the set
+  are kept; when the host is synced the set gets a lane again, so the host sees neither `EVT_SET_STOPPED` nor an error. A SET_UPDATE
+  or a SET_START that arrives inside the window is accepted (ACK `OK`) and takes effect with the restart. If the restart itself
+  fails the set is dropped with `EVT_SET_STOPPED(1)` as for any other error.
+- *Rate guard.* An automatic controller reset is refused when the previous one started less than **10 s** ago (the bench
+  needed 6 - 9 in 30 minutes, one per 3 - 5 minutes). A refused reset changes nothing: the failing calls keep failing as ordinary
+  errors (`ble_errors`), and the 12-failure rule above asks for a chip reset after about a second (at most 3 in a row, then
+  `breaker_suspended`, section 24). So a shortage that a controller reset does not cure can neither loop nor hide. What a user
+  sees while the guard refuses a reset: only ordinary errors (ACK `BLE_ERROR` with rc 519, `EVT_SET_STOPPED`, `ble_errors` rising,
+  the LED error pattern, in shaped mode the 100 ms lane back-off) until the guard expires or the breaker resets the chip. GET_DIAG
+  has no counter for "reset refused by the guard" (a possible later addition). The bench
+  hook below is not rate limited.
+
+Operations: 1 configure, 2 set_addr, 3 set_data (start), 4 rsp_set_data, 5 start, 6 stop, 7 remove,
+8 update_set_data (in-place update), 9 update_fallback (stop / set_data / start of a direct set), 10 restart (after
+an ended connectable advertisement or a stale completion).
+
+Golden vector (`test_encode_diag` in `test/host/test_codec.c`, `tools/tests/test_diag_framing.py`): last failure `start` on
+lane 3 with rc 0x0203, top = (start, 0x0203, 300x) and (remove, 4, 2x), 5 stale events, 6 heals, mbuf low-water 17,
+1 mbuf failure, 2 connections, 9 lane resets, lane_fail[0] = 11, lane_fail[15] = 255, 2 breaker resets, suspended gives the payload
+
+`05 03 03 02 05 03 02 2C 01 07 04 00 02 00 00 00 00 00 00 05 00 06 00 11 01 00 02 09 00 0B 00 00 00 00 00 00 00 00 00 00 00 00 00 00 FF 02 01`
+
+`tools/bc2adv.py diag` prints it.

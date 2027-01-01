@@ -9,6 +9,11 @@ small command line on top of it:
     hold    start one advertising set, keep it alive, stop it afterwards
     shell   interactive prompt with a background keep-alive
     bench   measure update round-trip time and device processing time
+    stats, tuning   protocol 1.2/1.3: firmware counters and volatile tuning values
+    diag    firmware 0.4.1: BLE adapter failure diagnostics (GET_DIAG)
+    shaper  protocol 1.3: start N virtual sets, update some, print the shaper counters
+    ctrl-reset   firmware 0.4.3 bench hook: reset the BLE controller on purpose
+    stress  firmware 0.4.1: soak test (start / update / stop / reconnect cycles), fails at the first ble_error
     fuzz    send garbage / truncated / corrupted frames between valid ones
     scan, connect, discover, read, write, write-cmd, notify, disconnect, gatt-status, failsafe,
     gatt-bench, gatt-shell, connspike   GATT central tests (protocol 1.1, docs/protocol.md 13+)
@@ -17,7 +22,9 @@ The framing part (crc16, Frame, encode, Decoder) does not need pyserial so it ca
 without hardware (tools/tests/test_framing.py).
 """
 import argparse
+import csv
 import queue
+import random
 import struct
 import sys
 import threading
@@ -29,7 +36,7 @@ import time
 SOF = 0xB2
 MIN_LEN, MAX_LEN, MAX_PAYLOAD = 2, 62, 60
 FRAME_TIMEOUT_S = 0.2
-PROTO_MAJOR, PROTO_MINOR = 1, 2
+PROTO_MAJOR, PROTO_MINOR = 1, 3
 MAGIC = b"BC2ADV"
 USB_VID, USB_PID = 0x303A, 0x1001  # fixed identity of the ESP32-S3 USB Serial/JTAG peripheral
 
@@ -38,9 +45,25 @@ MSG_SET_START, MSG_SET_UPDATE, MSG_SET_STOP, MSG_STOP_ALL, MSG_GET_STATUS = 0x10
 MSG_ACK, MSG_HELLO_RSP, MSG_PONG, MSG_SET_STATUS_RSP = 0x80, 0x81, 0x82, 0x83
 # Protocol 1.2: statistics and tuning (docs/protocol.md section 20)
 MSG_GET_STATS, MSG_GET_TUNING, MSG_SET_TUNING, MSG_STATS_RSP = 0x20, 0x21, 0x22, 0xA2
-TUNE_KEYS = {"chan_map": 1, "interval_spread": 2, "update_mode": 3}
+# Additive in firmware 0.4.1 (docs/protocol.md section 27): adapter diagnostics
+MSG_GET_DIAG, MSG_DIAG_RSP = 0x23, 0xA3
+DIAG_RSP_LEN, DIAG_LANES = 45, 16      # 45 bytes up to the lane counters; 0.4.1 adds 2 more (breaker guard), 0.4.2 13 more
+DIAG_RSP_FULL_LEN = 60                 # firmware 0.4.2
+RESET_REASONS = {0: "unknown", 1: "power-on", 2: "external pin", 3: "software", 4: "panic", 5: "interrupt watchdog",
+                 6: "task watchdog", 7: "other watchdog", 8: "deep sleep", 9: "brownout", 10: "SDIO", 11: "USB", 12: "JTAG"}
+DIAG_OPS = {0: "none", 1: "configure", 2: "set_addr", 3: "set_data", 4: "rsp_set_data", 5: "start", 6: "stop",
+            7: "remove", 8: "update_set_data", 9: "update_fallback", 10: "restart"}
+# Firmware 0.4.3: SET_TUNING key 9 = bench hook, value 1 resets the BLE controller on purpose (docs/protocol.md section 25);
+# deliberately not part of TUNE_KEYS: it is a trigger that stores nothing, `tuning` (read all) must not list it
+BENCH_CTRL_RESET_KEY = 9
+# Protocol 1.3: shaper / virtual sets (docs/protocol.md sections 23-26); key 8 is read only
+TUNE_KEYS = {"chan_map": 1, "interval_spread": 2, "update_mode": 3, "shaper_mode": 4, "slot_events": 5,
+             "min_sends": 6, "max_age_ms": 7, "shaper_state": 8}
 STATS_FIELDS = ("uptime_ms", "frames_rx", "parse_errors", "set_starts", "set_updates", "ble_errors",
                 "update_us_last", "update_us_max", "update_us_total", "gatt_drops")
+# Appended by a 1.3 firmware (60 byte STATS_RSP) when the HELLO announced minor >= 3
+SHAPER_STATS_FIELDS = ("shaper_slots", "shaper_completes", "shaper_slot_timeouts", "shaper_gap_ms_max",
+                       "shaper_stop_late")
 MSG_EVT_SET_STOPPED, MSG_EVT_BUTTON, MSG_EVT_TIMEOUT = 0xE0, 0xE1, 0xE2
 # Protocol 1.1: scanning and GATT central
 (MSG_SCAN_START, MSG_SCAN_STOP, MSG_CONNECT, MSG_DISCONNECT, MSG_DISCOVER, MSG_READ, MSG_WRITE,
@@ -80,10 +103,58 @@ def stats_payload(reset=False):
 
 
 def parse_stats(payload):
-    """Decode a STATS_RSP payload (ten u32, see STATS_FIELDS) into a dict."""
-    if len(payload) < 4 * len(STATS_FIELDS):
+    """Decode a STATS_RSP payload (ten u32, see STATS_FIELDS; five more with protocol 1.3) into a dict."""
+    fields = STATS_FIELDS
+    if len(payload) >= 4 * (len(STATS_FIELDS) + len(SHAPER_STATS_FIELDS)):
+        fields = STATS_FIELDS + SHAPER_STATS_FIELDS
+    if len(payload) < 4 * len(fields):
         raise ValueError("STATS_RSP too short")
-    return dict(zip(STATS_FIELDS, struct.unpack("<%dI" % len(STATS_FIELDS), payload[:4 * len(STATS_FIELDS)])))
+    return dict(zip(fields, struct.unpack("<%dI" % len(fields), payload[:4 * len(fields)])))
+
+
+def parse_diag(payload):
+    """Decode a DIAG_RSP payload (45 bytes, docs/protocol.md section 27) into a dict.
+
+    `top` is a list of (op name, rc, count) for the used entries, `lane_fail` the 16 per-lane counters."""
+    if len(payload) < DIAG_RSP_LEN:
+        raise ValueError("DIAG_RSP too short")
+    last_op, last_lane, last_rc = struct.unpack_from("<BBH", payload, 0)
+    top = []
+    for i in range(3):
+        op, rc, count = struct.unpack_from("<BHH", payload, 4 + 5 * i)
+        if count:
+            top.append((DIAG_OPS.get(op, str(op)), rc, count))
+    stale, heals, mbuf_min, mbuf_fail, conns, resets = struct.unpack_from("<HHBHBH", payload, 19)
+    return {"last_op": DIAG_OPS.get(last_op, str(last_op)), "last_lane": last_lane, "last_rc": last_rc,
+            "top": top, "stale_events": stale, "heals": heals, "mbuf_free_min": mbuf_min,
+            "mbuf_alloc_fail": mbuf_fail, "connections": conns, "lane_resets": resets,
+            "lane_fail": list(payload[29:29 + DIAG_LANES]),
+            "breaker_resets": payload[45] if len(payload) > 45 else 0,
+            "breaker_suspended": payload[46] if len(payload) > 46 else 0,
+            **parse_diag_platform(payload)}
+
+
+def parse_diag_platform(payload):
+    """The 0.4.2 tail of DIAG_RSP (bytes 47..59): reset reason, boot count, transient retries, controller resets, heap; zeros on older builds."""
+    if len(payload) < DIAG_RSP_FULL_LEN:
+        return {"reset_reason": 0, "boot_count": 0, "transient": 0, "ctrl_resets": 0, "heap_free_kb": 0,
+                "heap_min": 0}
+    reason, boots, transient, ctrl_resets, heap_free_kb, heap_min = struct.unpack_from("<BHHHHI", payload, 47)
+    return {"reset_reason": reason, "boot_count": boots, "transient": transient,
+            "ctrl_resets": ctrl_resets, "heap_free_kb": heap_free_kb, "heap_min": heap_min}
+
+
+def format_diag(diag):
+    """Multi line text of parse_diag() for `bc2adv diag`."""
+    lines = ["last failure      %s rc=%d lane=%d" % (diag["last_op"], diag["last_rc"], diag["last_lane"])]
+    for op, rc, count in diag["top"]:
+        lines.append("  frequent        %-16s rc=%-6d x%d" % (op, rc, count))
+    for key in ("stale_events", "heals", "mbuf_free_min", "mbuf_alloc_fail", "connections", "lane_resets", "breaker_resets",
+                "breaker_suspended", "transient", "ctrl_resets", "boot_count", "heap_free_kb", "heap_min"):
+        lines.append("%-17s %d" % (key, diag[key]))
+    lines.append("%-17s %d (%s)" % ("reset_reason", diag["reset_reason"], RESET_REASONS.get(diag["reset_reason"], "?")))
+    lines.append("lane_fail         %s" % " ".join(str(v) for v in diag["lane_fail"]))
+    return "\n".join(lines)
 
 
 def tuning_payload(key, value=None):
@@ -354,6 +425,9 @@ def parse_hello_rsp(payload):
         struct.unpack_from("<5B", payload, 27) if len(payload) >= 32 else (0, 0, 0, 0, 0))
     caps.update({"gatt_flags": gatt_flags, "max_conns": max_conns, "max_value_len": max_value,
                  "max_scan_data": max_scan, "failsafe_slots": failsafe_slots})
+    # Protocol 1.3 appends the shaper block (only sent when the HELLO announced minor >= 3)
+    shaper_flags, max_virtual, physical = struct.unpack_from("<3B", payload, 32) if len(payload) >= 35 else (0, 0, 0)
+    caps.update({"shaper_flags": shaper_flags, "max_virtual_sets": max_virtual, "physical_sets": physical})
     return caps
 
 
@@ -431,6 +505,8 @@ class Link:
             with self.write_lock:
                 self.seq = (self.seq % 255) + 1
                 seq = self.seq
+                with self.cond:
+                    self.responses.pop(seq, None)    # a late answer of an earlier request that used this SEQ (wrap-around)
                 wire = encode(Frame(type_, seq, payload))
                 self._log("->", wire)
                 t0 = time.perf_counter()
@@ -567,17 +643,105 @@ def cmd_stats(args):
         link.close()
 
 
+def cmd_diag(args):
+    """Print the adapter diagnostics (firmware 0.4.1 or newer)."""
+    link, _ = open_link(args)
+    try:
+        print(format_diag(read_diag(link)))
+    finally:
+        link.close()
+
+
+def read_diag(link):
+    """Read DIAG_RSP as a dict; raises DeviceError on a firmware that does not know GET_DIAG."""
+    frame, _ = link.request(MSG_GET_DIAG, b"")
+    if frame.type != MSG_DIAG_RSP:
+        raise DeviceError("firmware without GET_DIAG (needs 0.4.1, answer 0x%02X)" % frame.type)
+    return parse_diag(frame.payload)
+
+
 def cmd_tuning(args):
     link, _ = open_link(args)
     try:
         for name in ([args.key] if args.key else sorted(TUNE_KEYS, key=TUNE_KEYS.get)):
             value = None if args.value is None else int(args.value, 0)
-            if value is not None:
-                extra, _ = link.command(MSG_SET_TUNING, tuning_payload(name, value))
-            else:
-                extra, _ = link.command(MSG_GET_TUNING, tuning_payload(name))
+            try:
+                if value is not None:
+                    extra, _ = link.command(MSG_SET_TUNING, tuning_payload(name, value))
+                else:
+                    extra, _ = link.command(MSG_GET_TUNING, tuning_payload(name))
+            except DeviceError as exc:
+                if args.key or exc.status != 3:        # BAD_PARAM for a key an older firmware does not know
+                    raise
+                print("%-16s n/a (firmware too old)" % name)
+                continue
             print("%-16s %d" % (name, parse_tuning(extra)[1]))
     finally:
+        link.close()
+
+
+def ctrl_reset_snapshot(link):
+    """Read ctrl_resets (GET_DIAG), ble_errors (GET_STATS) and the shaper state (tuning key 8) as one dict."""
+    state = parse_tuning(link.command(MSG_GET_TUNING, tuning_payload("shaper_state"))[0])[1]
+    return {"ctrl_resets": read_diag(link)["ctrl_resets"], "ble_errors": shaper_counters(link)["ble_errors"],
+            "shaper_state": state}
+
+
+def drain_set_stopped(link, found):
+    """Move every queued EVT_SET_STOPPED of the link into `found` as (set_id, reason); other events are dropped."""
+    while True:
+        try:
+            frame = link.events.get_nowait()
+        except queue.Empty:
+            return
+        if frame.type == MSG_EVT_SET_STOPPED:
+            found.append((frame.payload[0], frame.payload[1]))
+
+
+def cmd_ctrl_reset(args):
+    """Bench hook (firmware 0.4.3): reset the BLE controller on purpose, to see what real hubs do (docs/protocol.md section 25).
+
+    A keep-alive thread pings during the pauses (the session ends after the keep-alive time without a frame, the
+    next reset would fail with NO_SESSION). With --sets N the command starts N sets first and stops them at the end.
+    """
+    link, caps = open_link(args)
+    stop_event = threading.Event()
+    threading.Thread(target=keepalive_loop, args=(link, caps, stop_event), daemon=True).start()
+    stopped = []                                         # EVT_SET_STOPPED seen: (set_id, reason)
+    try:
+        for i in range(args.sets):
+            link.command(MSG_SET_START, set_start_payload(i, 0xFFEE, bytes([0xEE, i] + [0] * 22), add_flags=False))
+        if args.sets:
+            print("%d sets started" % args.sets)
+        before = ctrl_reset_snapshot(link)
+        print("before: %s" % before)
+        for i in range(args.count):
+            if i:
+                time.sleep(args.interval)
+            link.command(MSG_SET_TUNING, tuning_payload(BENCH_CTRL_RESET_KEY, 1))
+            print("controller reset %d of %d requested" % (i + 1, args.count))
+            drain_set_stopped(link, stopped)
+        time.sleep(0.5)                                  # let the host sync again before reading the counters
+        drain_set_stopped(link, stopped)
+        after = ctrl_reset_snapshot(link)
+        print("after:  %s" % after)
+        print("ctrl_resets: %d -> %d" % (before["ctrl_resets"], after["ctrl_resets"]))
+        print("ble_errors: %d -> %d" % (before["ble_errors"], after["ble_errors"]))
+        for set_id, reason in stopped:
+            print("EVT_SET_STOPPED set %d reason %d" % (set_id, reason))
+        print("%d EVT_SET_STOPPED events" % len(stopped))
+    except DeviceError as exc:
+        if exc.status == 3:
+            raise DeviceError("firmware without the bench hook (needs 0.4.3): %s" % exc, exc.status, exc.extra)
+        raise
+    finally:
+        stop_event.set()
+        if args.sets:
+            try:
+                link.command(MSG_STOP_ALL)
+                print("stopped")
+            except DeviceError as exc:
+                print("stop failed: %s" % exc)
         link.close()
 
 
@@ -685,6 +849,313 @@ def cmd_bench(args):
         print("%d updates; round trip ms min/avg/max = %.2f/%.2f/%.2f; device us min/avg/max = %d/%d/%d" % (
             len(rtts), min(rtts), sum(rtts) / len(rtts), max(rtts),
             min(device_us), sum(device_us) // len(device_us), max(device_us)))
+
+
+def shaper_counters(link):
+    """Read the shaper counters (protocol 1.3 STATS_RSP) as a dict; raises DeviceError on older firmware."""
+    frame, _ = link.request(MSG_GET_STATS, stats_payload())
+    stats = parse_stats(frame.payload) if frame.type == MSG_STATS_RSP else {}
+    if "shaper_slots" not in stats:
+        raise DeviceError("firmware without protocol 1.3 (no shaper counters)")
+    return stats
+
+
+def cmd_shaper(args):
+    """Start N virtual sets, update some of them at a fixed rate and print the shaper counters.
+
+    Bench tool for protocol 1.3: with N above the physical set count the firmware time-shares the sets; the
+    counter deltas show slots, confirmed completions, deadline stops, the longest gap and late stops.
+    """
+    link, caps = open_link(args)
+    if args.sets > caps["max_sets"] and not caps.get("shaper_flags", 0) & 1:
+        link.close()
+        raise DeviceError("%d sets requested but the firmware has only %d physical sets and no virtual sets"
+                          % (args.sets, caps["max_sets"]))
+    stop_event = threading.Event()
+    threading.Thread(target=keepalive_loop, args=(link, caps, stop_event), daemon=True).start()
+    ids = list(range(args.first_id, args.first_id + args.sets))
+    updated = [i for i in ids if args.update_sets is None or i in args.update_sets]
+    try:
+        if args.mode is not None:
+            link.command(MSG_SET_TUNING, tuning_payload("shaper_mode", args.mode))
+        link.request(MSG_GET_STATS, stats_payload(True))              # zero the counters
+        for i in ids:
+            link.command(MSG_SET_START, set_start_payload(i, args.mfr, bytes([i] * 8), tx=args.tx))
+        print("%d sets started (ids %d..%d), shaper state %d" % (
+            len(ids), ids[0], ids[-1], parse_tuning(link.command(MSG_GET_TUNING, tuning_payload("shaper_state"))[0])[1]))
+        end = time.monotonic() + args.seconds
+        count = 0
+        while time.monotonic() < end:
+            t_next = time.monotonic() + 1.0 / max(args.rate, 0.1)
+            if updated and args.rate > 0:
+                sid = updated[count % len(updated)]
+                link.command(MSG_SET_UPDATE, set_update_payload(sid, args.mfr, bytes([sid, count & 0xFF] * 4)))
+                count += 1
+            time.sleep(max(0.0, t_next - time.monotonic()))
+        stats = shaper_counters(link)
+        print("%d updates sent" % count)
+        for key in SHAPER_STATS_FIELDS:
+            print("%-22s %d" % (key, stats[key]))
+        print("%-22s %d" % ("ble_errors", stats["ble_errors"]))
+    finally:
+        stop_event.set()
+        try:
+            link.command(MSG_STOP_ALL)
+        except DeviceError:
+            pass
+        link.close()
+
+
+# Kinds of sets the stress test starts (add_flags, pdu): MouldKing / SCM8 / CaDA revision 1 and 2 style telegrams.
+# Different kinds cannot share a NimBLE instance configuration, which is what makes lane re-use fail in a buggy firmware.
+STRESS_KINDS = [(True, "ind"), (False, "ind"), (True, "nonconn"), (True, "scan")]
+STRESS_COUNTS = [6, 8, 8, 10, 12, 12, 14, 16, 16, 16]     # biased to 8 / 12 / 16 virtual sets
+STRESS_SAMPLE_S = 5.0                                     # statistics + diagnostics every 5 s
+STRESS_UPDATE_HZ = 30.0                                   # SET_UPDATE bursts (the rate of the task 240 bench)
+STRESS_MBUF_MIN = 4                                       # pass criterion: lowest free mbuf count
+
+
+class StressRunner:
+    """Soak test of the shaper: random start / update / stop / stop_all / reconnect / idle phases.
+
+    Fails at the first increase of `ble_errors` (and names the failing call from GET_DIAG), on a slot timeout,
+    a chip reset requested by the lane circuit breaker or a low mbuf pool. Writes one CSV row per sample.
+    Time and sleeping are injected so the logic is unit tested without hardware (tools/tests/test_stress.py).
+    """
+
+    def __init__(self, link, caps, seed=1, min_sets=6, max_sets=16, log=None, clock=time.monotonic, sleep=time.sleep,
+                 continue_on_error=False, max_ctrl_resets=None):
+        self.link, self.caps = link, caps
+        self.max_ctrl_resets = max_ctrl_resets       # None = controller resets are tolerated, N = more than N is a problem
+        self.ctrl_reported = 0                       # highest ctrl_resets value already reported as a problem
+        self.continue_on_error = continue_on_error   # True: keep running after a problem, collect them all
+        self.problems = []               # every problem seen (continue mode: all, else just the first)
+        self.seen = {}                   # counter name -> value of the last sample
+        self.prev_uptime = self.prev_boot = None
+        self.mbuf_reported = False
+        self.last_status = 0             # status of the newest command that cmd() collected
+        self.last_sample = None          # (stats, diag) of the newest sample
+        self.rng = random.Random(seed)
+        self.min_sets = max(1, min_sets)
+        self.max_sets = min(max_sets, caps.get("max_virtual_sets", caps["max_sets"]))
+        self.log = log                   # csv writer or None
+        self.clock, self.sleep = clock, sleep
+        self.kinds = {}                  # running set id -> (add_flags, pdu)
+        self.counter = 0                 # update counter (payload)
+        self.failure = None              # text of the first failure
+        self.t0 = 0.0
+        self.last_ping = 0.0
+        self.next_sample = 0.0
+        self.samples = 0
+        self.mbuf_min = 255
+        self.cycles = 0
+
+    # ---- helpers -------------------------------------------------------------------------------------------
+    def cmd(self, type_, payload=b""):
+        """Send a command. In continue mode a BLE_ERROR answer (status 0x11) is a collected problem, not the end of the run.
+        Returns True if the device accepted the command."""
+        self.last_status = 0
+        try:
+            self.link.command(type_, payload)
+            return True
+        except DeviceError as exc:
+            self.last_status = exc.status
+            if self.continue_on_error and exc.status in (7, 9, 10):     # SET_NOT_FOUND (set dropped by the stick), BLE_ERROR, NO_RESOURCES
+                self.problems.append("command 0x%02X answered %s rc=0x%s at %.0f s" % (
+                    type_, STATUS_NAMES[exc.status], bytes(exc.extra[:2][::-1]).hex(), self.clock() - self.t0))
+                return False
+            raise
+
+    def pick_count(self):
+        """Number of sets of the next cycle: mostly min..max (biased), sometimes 1..5 to force direct <-> shaped."""
+        if self.rng.random() < 0.15:
+            return self.rng.randint(1, 5)
+        count = self.rng.choice(STRESS_COUNTS)
+        return max(self.min_sets, min(self.max_sets, count))
+
+    def start_sets(self, count):
+        """Make exactly the sets 0..count-1 run: stop the higher ids, start the missing ones with random kinds."""
+        for sid in sorted(self.kinds):
+            if sid >= count:
+                self.cmd(MSG_SET_STOP, bytes([sid]))
+                del self.kinds[sid]
+        for sid in range(count):
+            if sid in self.kinds:
+                continue
+            add_flags, pdu = self.rng.choice(STRESS_KINDS)
+            if self.cmd(MSG_SET_START, set_start_payload(sid, 0xFFF0, bytes([sid] * 8), add_flags=add_flags, pdu=pdu)):
+                self.kinds[sid] = (add_flags, pdu)
+
+    def stop_some(self):
+        """Stop a random subset (up to half) of the running sets."""
+        victims = self.rng.sample(sorted(self.kinds), self.rng.randint(1, max(1, len(self.kinds) // 2)))
+        for sid in victims:
+            self.cmd(MSG_SET_STOP, bytes([sid]))
+            del self.kinds[sid]
+
+    def stop_all(self):
+        self.link.command(MSG_STOP_ALL)
+        self.kinds.clear()
+
+    def sample(self, now):
+        """Read statistics and diagnostics, append a CSV row, remember the first failure."""
+        frame, _ = self.link.request(MSG_GET_STATS, stats_payload())
+        if frame.type != MSG_STATS_RSP:
+            # an ACK with an error (or anything else) instead of the statistics: a problem, not a crash of the tool
+            self.problems.append("GET_STATS answered 0x%02X %s at %.0f s" % (frame.type, frame.payload.hex(), now - self.t0))
+            if not self.continue_on_error:
+                self.failure = self.problems[-1]
+            return
+        stats = parse_stats(frame.payload)
+        diag = read_diag(self.link)
+        if diag["mbuf_free_min"] != 255:
+            self.mbuf_min = min(self.mbuf_min, diag["mbuf_free_min"])
+        self.samples += 1
+        if self.log is not None:
+            self.log.writerow([round(now - self.t0, 1), len(self.kinds), stats["ble_errors"], stats.get("shaper_slots", 0),
+                               stats.get("shaper_completes", 0), stats.get("shaper_slot_timeouts", 0), diag["last_op"],
+                               diag["last_rc"], diag["last_lane"], diag["mbuf_free_min"], diag["stale_events"],
+                               diag["heals"], diag["lane_resets"], diag["breaker_resets"], " ".join(str(v) for v in diag["lane_fail"]),
+                               stats["uptime_ms"], diag["reset_reason"], diag["boot_count"], diag["transient"],
+                               diag["ctrl_resets"], diag["heap_free_kb"], diag["heap_min"]])
+        self.last_sample = (stats, diag)
+        problem = self.find_problem(now, stats, diag)
+        if problem is not None:
+            self.problems.append(problem)
+            if not self.continue_on_error and self.failure is None:
+                self.failure = problem
+        self.prev_uptime, self.prev_boot = stats["uptime_ms"], diag["boot_count"]
+
+    def find_problem(self, now, stats, diag):
+        """Text of the first NEW problem of this sample (a counter that grew since the last sample, a reboot), else None."""
+        when = now - self.t0
+        if self.prev_uptime is not None and (stats["uptime_ms"] < self.prev_uptime or diag["boot_count"] != self.prev_boot):
+            return "stick rebooted at %.0f s (uptime %d ms, boot_count %d, reset_reason %d)" % (
+                when, stats["uptime_ms"], diag["boot_count"], diag["reset_reason"])
+        grew = {key: value - self.seen.get(key, 0) for key, value in (
+            ("ble_errors", stats["ble_errors"]), ("slot_timeouts", stats.get("shaper_slot_timeouts", 0)),
+            ("lane_resets", diag["lane_resets"]), ("breaker_resets", diag["breaker_resets"]),
+            ("breaker_suspended", diag["breaker_suspended"]))}
+        self.seen.update({"ble_errors": stats["ble_errors"], "slot_timeouts": stats.get("shaper_slot_timeouts", 0),
+                          "lane_resets": diag["lane_resets"], "breaker_resets": diag["breaker_resets"],
+                          "breaker_suspended": diag["breaker_suspended"]})
+        if grew["ble_errors"] > 0:
+            return "ble_errors +%d (total %d) at %.0f s, last failing call %s rc=%d lane=%d (frequent: %s)" % (
+                grew["ble_errors"], stats["ble_errors"], when, diag["last_op"], diag["last_rc"], diag["last_lane"],
+                ", ".join("%s rc=%d x%d" % t for t in diag["top"]))
+        if grew["slot_timeouts"] > 0:
+            return "shaper_slot_timeouts = %d at %.0f s" % (stats["shaper_slot_timeouts"], when)
+        if grew["lane_resets"] > 0 or grew["breaker_resets"] > 0 or grew["breaker_suspended"] > 0:
+            return "lane circuit breaker fired (lane_resets %d, consecutive breaker resets %d, suspended %d) at %.0f s" % (
+                diag["lane_resets"], diag["breaker_resets"], diag["breaker_suspended"], when)
+        if self.max_ctrl_resets is not None and diag["ctrl_resets"] > max(self.max_ctrl_resets, self.ctrl_reported):
+            self.ctrl_reported = diag["ctrl_resets"]
+            return "ctrl_resets %d is above the limit %d at %.0f s (transient %d)" % (
+                diag["ctrl_resets"], self.max_ctrl_resets, when, diag["transient"])
+        if self.mbuf_min < STRESS_MBUF_MIN and not self.mbuf_reported:
+            self.mbuf_reported = True
+            return "mbuf pool low-water mark %d at %.0f s" % (self.mbuf_min, when)
+        return None
+
+    def hold(self, seconds, updates=True):
+        """Keep the session alive for `seconds`: SET_UPDATE bursts, PINGs, samples. Stops early on a failure."""
+        end = self.clock() + seconds
+        period = 1.0 / STRESS_UPDATE_HZ
+        while self.failure is None and self.clock() < end:
+            now = self.clock()
+            if updates and self.kinds:
+                sid = self.rng.choice(sorted(self.kinds))
+                self.counter += 1
+                self.cmd(MSG_SET_UPDATE, set_update_payload(sid, 0xFFF0, bytes([sid, self.counter & 0xFF] * 4)))
+                if self.last_status == 7:
+                    self.kinds.pop(sid, None)              # the stick dropped the set (it would have sent EVT_SET_STOPPED)
+            elif now - self.last_ping >= 0.25:
+                self.link.request(MSG_PING)
+                self.last_ping = now
+            if now >= self.next_sample:
+                self.sample(now)
+                self.next_sample = now + STRESS_SAMPLE_S
+            self.sleep(max(0.0, period - (self.clock() - now)))
+
+    # ---- main loop -----------------------------------------------------------------------------------------
+    def run(self, seconds):
+        """Run for `seconds`; returns True if no failure was seen."""
+        self.link.request(MSG_GET_STATS, stats_payload(True))
+        self.t0 = self.last_ping = self.clock()
+        self.next_sample = self.t0 + STRESS_SAMPLE_S
+        next_stop_all = self.t0 + 60.0
+        try:
+            while self.failure is None and self.clock() - self.t0 < seconds:
+                self.cycles += 1
+                roll = self.rng.random()
+                if roll < 0.10:                                   # idle pause: everything off, only keep-alive
+                    self.stop_all()
+                    self.hold(5.0, updates=False)
+                    continue
+                self.start_sets(self.pick_count())
+                if roll < 0.30:                                   # abrupt reconnect: stop all, start again at once
+                    self.stop_all()
+                    self.start_sets(self.pick_count())
+                self.hold(self.rng.uniform(3.0, 15.0))
+                if self.rng.random() < 0.4 and self.kinds:
+                    self.stop_some()
+                    self.hold(2.0)
+                if self.clock() >= next_stop_all:
+                    next_stop_all = self.clock() + 60.0
+                    self.stop_all()
+                    self.hold(1.0, updates=False)
+        except DeviceError as exc:
+            self.failure = self.failure or "device error: %s" % exc
+            self.problems.append("device error: %s" % exc)
+        finally:
+            try:
+                self.link.command(MSG_STOP_ALL)
+            except DeviceError:
+                pass
+        if not any(p.startswith("device error") for p in self.problems):
+            self.sample(self.clock())                             # final reading after the last phase (also after a failure)
+        return not self.problems
+
+    def summary(self):
+        """One line for the console."""
+        elapsed = self.clock() - self.t0
+        diag = self.last_sample[1] if self.last_sample is not None else None
+        counters = ", ctrl_resets %d, transient %d" % (diag["ctrl_resets"], diag["transient"]) if diag else ""
+        text = "%s after %.0f s, %d cycles, %d samples, mbuf low-water %s%s%s" % (
+            "FAIL" if self.problems else "PASS", elapsed, self.cycles, self.samples,
+            self.mbuf_min if self.mbuf_min != 255 else "n/a", counters, ": " + self.problems[0] if self.problems else "")
+        if len(self.problems) > 1:
+            text += "\n  %d problems in total:\n    %s" % (len(self.problems), "\n    ".join(self.problems))
+        return text
+
+
+def cmd_stress(args):
+    """Soak test for firmware 0.4.1: exit code 0 only if `ble_errors` stayed 0 for the whole run."""
+    link, caps = open_link(args)
+    if not caps.get("shaper_flags", 0) & 1:
+        link.close()
+        raise DeviceError("firmware without virtual sets (protocol 1.3) cannot run the stress test")
+    log_path = args.log or "stress-seed%d.csv" % args.seed
+    try:
+        with open(log_path, "w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(STRESS_CSV_HEADER)
+            runner = StressRunner(link, caps, args.seed, args.min_sets, args.max_sets, writer,
+                                  continue_on_error=args.continue_on_error, max_ctrl_resets=args.max_ctrl_resets)
+            ok = runner.run(args.minutes * 60.0)
+            print(runner.summary())
+            if runner.last_sample is not None:           # the state at the end, read in the same session (no reopen!)
+                print("final diag:\n" + format_diag(runner.last_sample[1]))
+                print("final stats: " + " ".join("%s=%s" % kv for kv in runner.last_sample[0].items()))
+            print("log: %s" % log_path)
+    finally:
+        link.close()
+    return 0 if ok else 1
+
+
+STRESS_CSV_HEADER = ["time_s", "sets", "ble_errors", "shaper_slots", "shaper_completes", "slot_timeouts", "last_op",
+                     "last_rc", "last_lane", "mbuf_free_min", "stale_events", "heals", "lane_resets", "breaker_resets", "lane_fail",
+                     "uptime_ms", "reset_reason", "boot_count", "transient", "ctrl_resets", "heap_free_kb", "heap_min"]
 
 
 def cmd_fuzz(args):
@@ -1213,10 +1684,42 @@ def build_parser():
     stats = sub.add_parser("stats", help="protocol 1.2: read the firmware counters")
     stats.add_argument("--reset", action="store_true", help="zero the counters after reading")
     stats.set_defaults(func=cmd_stats)
+    diag = sub.add_parser("diag", help="firmware 0.4.1: read the BLE adapter diagnostics (failures, mbuf pool, lanes)")
+    diag.set_defaults(func=cmd_diag)
     tuning = sub.add_parser("tuning", help="protocol 1.2: read or change tuning values (volatile)")
     tuning.add_argument("key", nargs="?", choices=sorted(TUNE_KEYS), help="default: read all")
     tuning.add_argument("value", nargs="?", help="new value; omit to read")
     tuning.set_defaults(func=cmd_tuning)
+    ctrl = sub.add_parser("ctrl-reset", help="firmware 0.4.3 bench hook: reset the BLE controller on purpose "
+                                             "(ends all advertising, GATT links and the scan; sets restart)")
+    ctrl.add_argument("--count", type=int, default=1, help="number of resets")
+    ctrl.add_argument("--interval", type=float, default=1.0, help="seconds between resets")
+    ctrl.add_argument("--sets", type=int, default=0, help="start N sets before the resets and stop them at the end")
+    ctrl.set_defaults(func=cmd_ctrl_reset)
+    shaper = sub.add_parser("shaper", help="protocol 1.3: start N virtual sets, update some, print the shaper counters")
+    shaper.add_argument("--sets", type=int, default=8, help="number of sets to start (up to 16)")
+    shaper.add_argument("--first-id", type=int, default=0)
+    shaper.add_argument("--mfr", type=parse_int, default=0xFFF0)
+    shaper.add_argument("--tx", type=int, default=127)
+    shaper.add_argument("--rate", type=float, default=20.0, help="SET_UPDATE per second (0 = none), round robin")
+    shaper.add_argument("--update-sets", type=lambda t: [int(x) for x in t.split(",")], default=None,
+                        help="comma separated ids that get updates (default: all)")
+    shaper.add_argument("--mode", type=int, choices=(0, 1, 2), default=None,
+                        help="SHAPER_MODE tuning: 0 off, 1 automatic, 2 always shaped (bench)")
+    shaper.add_argument("--seconds", type=float, default=10.0)
+    shaper.set_defaults(func=cmd_shaper)
+    stress = sub.add_parser("stress", help="firmware 0.4.1+: soak test of the shaper, fails at the first ble_error (or continues)")
+    stress.add_argument("--minutes", type=float, default=30.0)
+    stress.add_argument("--min-sets", type=int, default=6)
+    stress.add_argument("--max-sets", type=int, default=16)
+    stress.add_argument("--seed", type=int, default=1)
+    stress.add_argument("--continue-on-error", action="store_true",
+                        help="do not stop at the first problem: collect all, the exit code is still 1 if there was one")
+    stress.add_argument("--max-ctrl-resets", type=int, default=None, metavar="N",
+                        help="firmware 0.4.2+: BLE controller resets the run may cause; more than N is a problem "
+                             "(default: only reported in the summary)")
+    stress.add_argument("--log", default=None, help="CSV file (default stress-seed<N>.csv)")
+    stress.set_defaults(func=cmd_stress)
     sub.add_parser("shell").set_defaults(func=cmd_shell)
     bench = sub.add_parser("bench")
     bench.add_argument("--set", type=int, default=0)

@@ -21,6 +21,32 @@ static const uint8_t GV_STATS_RSP[] = {0xB2, 0x2A, 0xA2, 0x17, 0xC0, 0xD4, 0x01,
                                        0x01, 0x00, 0x00, 0x00, 0x62, 0x02, 0x00, 0x00, 0xBA, 0x04, 0x00, 0x00,
                                        0x80, 0xAD, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB8, 0x25};
 
+/* Golden vectors 1.3 (generated with tools/bc2adv.py, listed in docs/protocol.md section 26) */
+static const uint8_t GV13_HELLO[] = {0xB2, 0x06, 0x01, 0x1C, 0x01, 0x03, 0xE8, 0x03, 0xA6, 0x1C};
+static const uint8_t GV13_HELLO_RSP[] = {0xB2, 0x25, 0x81, 0x1C, 0x42, 0x43, 0x32, 0x41, 0x44, 0x56, 0x00, 0x01, 0x03,
+                                         0x00, 0x04, 0x04, 0x05, 0x18, 0x1B, 0x20, 0x00, 0x00, 0x40, 0xE8, 0x03, 0x24,
+                                         0x0A, 0xBC, 0x11, 0x22, 0x33, 0x07, 0x04, 0x38, 0x1F, 0x04, 0x03, 0x10, 0x05,
+                                         0xE4, 0xF6};
+static const uint8_t GV13_SET_TUNING_MODE[] = {0xB2, 0x07, 0x22, 0x1D, 0x04, 0x02, 0x00, 0x00, 0x00, 0x9A, 0xC8};
+static const uint8_t GV13_SET_TUNING_MIN[] = {0xB2, 0x07, 0x22, 0x1E, 0x06, 0x05, 0x00, 0x00, 0x00, 0xD4, 0x13};
+static const uint8_t GV13_GET_TUNING_STATE[] = {0xB2, 0x03, 0x21, 0x1F, 0x08, 0xAF, 0x3C};
+static const uint8_t GV13_ACK_GET_TUNING_STATE[] = {0xB2, 0x09, 0x80, 0x1F, 0x21, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00,
+                                                    0xFD, 0x3D};
+static const uint8_t GV13_SET_START7[] = {0xB2, 0x12, 0x10, 0x20, 0x07, 0x01, 0x20, 0x00, 0x7F, 0xF0, 0xFF, 0x08,
+                                          0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x4E, 0x2D};
+static const uint8_t GV13_SET_STOP7[] = {0xB2, 0x03, 0x12, 0x21, 0x07, 0x2F, 0x77};
+static const uint8_t GV13_ACK_SET_START7[] = {0xB2, 0x05, 0x80, 0x20, 0x10, 0x00, 0x09, 0xC5, 0x8A};
+static const uint8_t GV13_STATS_RSP[] = {
+    0xB2, 0x3E, 0xA2, 0x22, 0xC0, 0xD4, 0x01, 0x00, 0x88, 0x13, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00,
+    0x00, 0xC0, 0x12, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x62, 0x02, 0x00, 0x00, 0xBA, 0x04, 0x00, 0x00, 0x80, 0xAD,
+    0x2C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x12, 0x00, 0x00, 0xB6, 0x12, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0xA0,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x62, 0x02};
+
+/* Golden vectors 0.4.3 (docs/protocol.md section 25): SET_TUNING key 9 (BENCH_CTRL_RESET) = 1 and its ACK */
+static const uint8_t GV043_SET_TUNING_RESET[] = {0xB2, 0x07, 0x22, 0x2A, 0x09, 0x01, 0x00, 0x00, 0x00, 0xF1, 0x95};
+static const uint8_t GV043_ACK_SET_TUNING_RESET[] = {0xB2, 0x09, 0x80, 0x2A, 0x22, 0x00, 0x09, 0x01, 0x00, 0x00, 0x00,
+                                                     0x4C, 0x41};
+
 static const uint8_t DATA8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 
 /** Parse a golden vector into a frame. */
@@ -59,6 +85,58 @@ static int set_tuning(fake_env_t *env, uint8_t key, int32_t value)
     const uint32_t v = (uint32_t)value;
     const uint8_t p[5] = {key, (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
     return request(env, BC2_MSG_SET_TUNING, p, 5, &fr) && fr.type == BC2_MSG_ACK ? fr.payload[1] : -1;
+}
+
+/** Feed a golden vector to the core. */
+static void feed(fake_env_t *env, const uint8_t *wire, size_t len)
+{
+    fake_clear(env);
+    bc2_core_on_bytes(&env->core, wire, len, env->now_ms);
+}
+
+/** True if the captured output is exactly the golden frame @p wire. */
+static bool out_is(const fake_env_t *env, const uint8_t *wire, size_t len)
+{
+    return env->out_len == len && memcmp(env->out, wire, len) == 0;
+}
+
+/** Protocol 1.3 golden vectors: decoded, encoded and answered byte-exactly by the core. */
+static void test_golden_13(void)
+{
+    fake_env_t env = {0};
+    memset(&env, 0, sizeof(env));
+    env.feedback = true;                                    /* send feedback offered: shaper_flags = 3 */
+    fake_init(&env);
+    feed(&env, GV13_HELLO, sizeof(GV13_HELLO));
+    ASSERT_TRUE(out_is(&env, GV13_HELLO_RSP, sizeof(GV13_HELLO_RSP)));
+    fake_start(&env, 0, 0xFFF0, DATA8, 8);                  /* a real start teaches the applied tx power (9 dBm) */
+    feed(&env, GV13_SET_TUNING_MODE, sizeof(GV13_SET_TUNING_MODE));
+    feed(&env, GV13_SET_START7, sizeof(GV13_SET_START7));   /* mode 2: shaped, ACK carries the learnt tx */
+    ASSERT_TRUE(out_is(&env, GV13_ACK_SET_START7, sizeof(GV13_ACK_SET_START7)));
+    feed(&env, GV13_GET_TUNING_STATE, sizeof(GV13_GET_TUNING_STATE));
+    ASSERT_TRUE(out_is(&env, GV13_ACK_GET_TUNING_STATE, sizeof(GV13_ACK_GET_TUNING_STATE)));
+    feed(&env, GV13_SET_STOP7, sizeof(GV13_SET_STOP7));     /* deferred stop is acknowledged at once */
+    bc2_frame_t fr;
+    ASSERT_TRUE(fake_out_frame(&env, 0, &fr));
+    ASSERT_EQ(BC2_OK, fr.payload[1]);
+    feed(&env, GV13_SET_TUNING_MIN, sizeof(GV13_SET_TUNING_MIN));
+    ASSERT_TRUE(fake_out_frame(&env, 0, &fr));
+    ASSERT_EQ(BC2_OK, fr.payload[1]);
+
+    bc2_stats_t stats = {.uptime_ms = 120000, .frames_rx = 5000, .parse_errors = 2, .set_starts = 3,
+                         .set_updates = 4800, .ble_errors = 1, .update_us_last = 610, .update_us_max = 1210,
+                         .update_us_total = 2928000, .extended = true, .shaper_slots = 4800, .shaper_completes = 4790,
+                         .shaper_slot_timeouts = 3, .shaper_gap_ms_max = 160, .shaper_stop_late = 0};
+    uint8_t wire[BC2_MAX_FRAME];
+    bc2_encode_stats(&fr, 34, &stats);
+    ASSERT_EQ(sizeof(GV13_STATS_RSP), bc2_frame_encode(&fr, wire, sizeof(wire)));
+    ASSERT_MEM_EQ(GV13_STATS_RSP, wire, sizeof(GV13_STATS_RSP));
+    ASSERT_TRUE(parse_vector(GV13_SET_TUNING_MODE, sizeof(GV13_SET_TUNING_MODE), &fr));
+    uint8_t key = 0;
+    int32_t value = 0;
+    ASSERT_EQ(BC2_OK, bc2_decode_set_tuning(&fr, &key, &value));
+    ASSERT_EQ(BC2_TUNE_SHAPER_MODE, key);
+    ASSERT_EQ(2, value);
 }
 
 /** The request / response codecs are byte-exact. */
@@ -103,12 +181,12 @@ static void test_tuning_golden(void)
 /** Wrong payload lengths and out of range values. */
 static void test_tuning_validation(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     fake_hello(&env, 1000);
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, 0, 1));            /* unknown keys */
-    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, 4, 1));
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, 10, 1));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_CHAN_MAP, 0));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_CHAN_MAP, 8));
     ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_INTERVAL_SPREAD, -1));
@@ -127,10 +205,54 @@ static void test_tuning_validation(void)
     ASSERT_EQ(BC2_ERR_BAD_PARAM, fr.payload[1]);
 }
 
+/**
+ * Tuning key 9, BENCH_CTRL_RESET (firmware 0.4.3): value 1 asks the adapter for a controller reset, value 0 does nothing,
+ * everything else and an adapter without the hook answer BAD_PARAM, a reset that could not start answers BUSY. The key
+ * stores nothing: GET always reads 0 and HELLO has nothing to restore.
+ */
+static void test_bench_ctrl_reset_key(void)
+{
+    fake_env_t env = {0};
+    memset(&env, 0, sizeof(env));
+    env.has_bench = true;
+    env.bench_result = true;
+    fake_init(&env);
+    fake_hello(&env, 1000);
+    ASSERT_EQ(0, get_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET));
+    ASSERT_EQ(BC2_OK, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, 0));
+    fake_clear(&env);
+    feed(&env, GV043_SET_TUNING_RESET, sizeof(GV043_SET_TUNING_RESET));      /* the golden request ... */
+    ASSERT_TRUE(out_is(&env, GV043_ACK_SET_TUNING_RESET, sizeof(GV043_ACK_SET_TUNING_RESET)));   /* ... and its ACK */
+    ASSERT_EQ(1, env.bench_calls);
+    env.bench_calls = 0;
+    ASSERT_EQ(0, env.bench_calls);                                   /* value 0 is not a trigger */
+    ASSERT_EQ(BC2_OK, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, 1));
+    ASSERT_EQ(1, env.bench_calls);
+    ASSERT_EQ(0, get_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET));       /* stays off */
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, 2));
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, -1));
+    ASSERT_EQ(1, env.bench_calls);
+    env.bench_result = false;                                        /* host not synced / reset already running */
+    ASSERT_EQ(BC2_ERR_BUSY, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, 1));
+    ASSERT_EQ(2, env.bench_calls);
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, 10, 1));           /* the next key is still unknown */
+}
+
+/** Without the hook (a build or adapter that has none) the key does not exist: BAD_PARAM like any unknown key. */
+static void test_bench_ctrl_reset_key_absent(void)
+{
+    fake_env_t env = {0};
+    memset(&env, 0, sizeof(env));
+    fake_init(&env);
+    fake_hello(&env, 1000);
+    ASSERT_EQ(BC2_ERR_BAD_PARAM, set_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET, 1));
+    ASSERT_EQ(-1000, get_tuning(&env, BC2_TUNE_BENCH_CTRL_RESET));
+}
+
 /** The new requests need a session like all others. */
 static void test_tuning_needs_session(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     const uint8_t zero = 0;
     fake_init(&env);
@@ -143,7 +265,7 @@ static void test_tuning_needs_session(void)
 /** Tuning values reach the adapter, HELLO restores the defaults. */
 static void test_tuning_reaches_adapter_and_hello_resets(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     fake_hello(&env, 1000);
     ASSERT_EQ(BC2_OK, set_tuning(&env, BC2_TUNE_CHAN_MAP, 6));
@@ -165,7 +287,7 @@ static void test_tuning_reaches_adapter_and_hello_resets(void)
 /** Update mode 1 stops and starts the set again with the new data instead of changing it in place. */
 static void test_update_mode_restart(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     const uint8_t update[] = {0, 0xF0, 0xFF, 2, 9, 9};
     fake_init(&env);
@@ -199,7 +321,7 @@ static void test_update_mode_restart(void)
 /** Counters: starts, updates with the processing times, errors, reset on request and by HELLO. */
 static void test_stats(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     const uint8_t update[] = {0, 0xF0, 0xFF, 2, 9, 9};
     const uint8_t keep = 0;
@@ -238,7 +360,7 @@ static void test_stats(void)
 /** Corrupt frames are counted beyond the 16 bit counter of PONG, and HELLO zeroes the counters. */
 static void test_stats_parse_errors_and_hello(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     const uint8_t bad[] = {0xB2, 0x02, 0x02, 0x01, 0x00, 0x00};     /* wrong CRC */
     const uint8_t keep = 0;
@@ -257,7 +379,10 @@ static void test_stats_parse_errors_and_hello(void)
 void run_tuning_tests(void)
 {
     RUN_TEST(test_tuning_golden);
+    RUN_TEST(test_golden_13);
     RUN_TEST(test_tuning_validation);
+    RUN_TEST(test_bench_ctrl_reset_key);
+    RUN_TEST(test_bench_ctrl_reset_key_absent);
     RUN_TEST(test_tuning_needs_session);
     RUN_TEST(test_tuning_reaches_adapter_and_hello_resets);
     RUN_TEST(test_update_mode_restart);

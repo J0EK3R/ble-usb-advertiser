@@ -25,6 +25,20 @@ class TuningFramingTests(unittest.TestCase):
         self.assertEqual(H("B2 07 22 1B 02 28 00 00 00 1B D7"),
                          enc(F(bc2adv.MSG_SET_TUNING, 27, bc2adv.tuning_payload("interval_spread", 40))))
 
+    def test_bench_ctrl_reset_request_matches_the_golden_vector(self):
+        """Firmware 0.4.3: SET_TUNING key 9 value 1 (docs/protocol.md section 25), not part of the tuning key table."""
+        self.assertEqual(9, bc2adv.BENCH_CTRL_RESET_KEY)
+        self.assertNotIn(bc2adv.BENCH_CTRL_RESET_KEY, bc2adv.TUNE_KEYS.values())
+        request = bc2adv.Frame(bc2adv.MSG_SET_TUNING, 42, bc2adv.tuning_payload(bc2adv.BENCH_CTRL_RESET_KEY, 1))
+        self.assertEqual(H("B2 07 22 2A 09 01 00 00 00 F1 95"), bc2adv.encode(request))
+        ack = bc2adv.Frame(bc2adv.MSG_ACK, 42, H("22 00 09 01 00 00 00"))
+        self.assertEqual(H("B2 09 80 2A 22 00 09 01 00 00 00 4C 41"), bc2adv.encode(ack))
+
+    def test_ctrl_reset_command_is_registered(self):
+        args = bc2adv.build_parser().parse_args(["ctrl-reset", "--count", "3", "--interval", "2"])
+        self.assertEqual((3, 2.0), (args.count, args.interval))
+        self.assertIs(bc2adv.cmd_ctrl_reset, args.func)
+
     def test_stats_response_decodes(self):
         decoder = bc2adv.Decoder()
         frames = decoder.feed(H("B2 2A A2 17 C0 D4 01 00 88 13 00 00 02 00 00 00 03 00 00 00 C0 12 00 00 01 00 00 00 "

@@ -22,7 +22,7 @@ static const uint8_t DATA8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 /** Requests before HELLO are refused with NO_SESSION, PING included. */
 static void test_no_session(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     fake_start(&env, 0, 0xFFF0, DATA8, 8);
     fake_send(&env, BC2_MSG_PING, NULL, 0);
@@ -34,8 +34,8 @@ static void test_no_session(void)
 /** Unknown types, including the still reserved GATT ranges, give UNKNOWN_CMD (even before HELLO). */
 static void test_unknown_and_reserved_types(void)
 {
-    fake_env_t env;
-    const uint8_t types[] = {0x00, 0x03, 0x15, 0x23, 0x2F, BC2_RESERVED_GATT_REQ_FIRST, 0x40,
+    fake_env_t env = {0};
+    const uint8_t types[] = {0x00, 0x03, 0x15, 0x24, 0x2F, BC2_RESERVED_GATT_REQ_FIRST, 0x40,
                              BC2_RESERVED_GATT_REQ_LAST, BC2_RESERVED_GATT_RSP_FIRST,
                              BC2_RESERVED_GATT_RSP_LAST, BC2_RESERVED_GATT_EVT_FIRST,
                              BC2_RESERVED_GATT_EVT_LAST, BC2_MSG_ACK, BC2_MSG_READ_RSP, 0xFF};
@@ -50,7 +50,7 @@ static void test_unknown_and_reserved_types(void)
 /** HELLO answers with capabilities. */
 static void test_hello_ok(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     fake_hello(&env, 1000);
@@ -68,7 +68,7 @@ static void test_hello_ok(void)
 /** The set count reported follows the BLE adapter. */
 static void test_hello_reports_adapter_max_sets(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     env.max_sets = 3;
@@ -80,7 +80,7 @@ static void test_hello_reports_adapter_max_sets(void)
 /** A different proto major is refused and does not open a session. */
 static void test_hello_wrong_major(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     const uint8_t p[4] = {2, 0, 0xE8, 0x03};
     fake_init(&env);
     fake_send(&env, BC2_MSG_HELLO, p, 4);
@@ -95,7 +95,7 @@ static void test_hello_keepalive_clamp(void)
     const uint16_t req[] = {0, 50, 200, 5000, 65535};
     const uint16_t want[] = {1000, 200, 200, 5000, 10000};
     for (size_t i = 0; i < sizeof(req) / sizeof(req[0]); i++) {
-        fake_env_t env;
+        fake_env_t env = {0};
         bc2_frame_t fr;
         fake_init(&env);
         fake_hello(&env, req[i]);
@@ -107,7 +107,7 @@ static void test_hello_keepalive_clamp(void)
 /** PING answers PONG; GET_STATUS(0xFF) too. */
 static void test_ping_and_summary(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     fake_hello(&env, 1000);
@@ -127,7 +127,7 @@ static void test_ping_and_summary(void)
 /** SET_START success: BLE called once with the parameters, ACK carries applied tx power. */
 static void test_set_start_ok(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     fake_hello(&env, 1000);
@@ -146,7 +146,7 @@ static void test_set_start_ok(void)
 /** SET_START error cases: duplicate, out of range id, too large. */
 static void test_set_start_errors(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     uint8_t big[25] = {0};
     fake_init(&env);
     fake_hello(&env, 1000);
@@ -165,7 +165,7 @@ static void test_set_start_errors(void)
 /** A BLE error is reported with rc, the slot stays free and the LED shows ERROR. */
 static void test_set_start_ble_error(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     fake_hello(&env, 1000);
@@ -186,7 +186,7 @@ static void test_set_start_ble_error(void)
 /** SET_UPDATE: ok (with processing time), not running, BLE error, size limit by flags. */
 static void test_set_update(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     uint8_t p[4 + 25] = {0, 0xF0, 0xFF, 4, 9, 9, 9, 9};
     fake_init(&env);
@@ -222,7 +222,7 @@ static void test_set_update(void)
 /** Update of a set that is not running yields SET_NOT_FOUND. */
 static void test_set_update_not_found(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     const uint8_t p[8] = {3, 0xF0, 0xFF, 4, 1, 2, 3, 4};
     fake_init(&env);
     fake_hello(&env, 1000);
@@ -234,7 +234,7 @@ static void test_set_update_not_found(void)
 /** SET_STOP / STOP_ALL / GET_STATUS of a set. */
 static void test_stop_and_status(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     const uint8_t id0 = 0, id1 = 1;
     fake_init(&env);
@@ -263,7 +263,7 @@ static void test_stop_and_status(void)
 /** Wrong payload lengths give BAD_LENGTH. */
 static void test_bad_length(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     fake_hello(&env, 1000);
     fake_clear(&env);
@@ -278,7 +278,7 @@ static void test_bad_length(void)
 /** A second HELLO stops all running sets and clears the table. */
 static void test_hello_stops_sets(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     fake_hello(&env, 1000);
     fake_start(&env, 0, 0xFFF0, DATA8, 8);
@@ -293,7 +293,7 @@ static void test_hello_stops_sets(void)
 /** Keep-alive timeout: nothing at keepalive-1, everything stopped at keepalive. */
 static void test_keepalive_timeout(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     env.now_ms = 1000;
@@ -320,7 +320,7 @@ static void test_keepalive_timeout(void)
 /** Any valid frame (PING) postpones the timeout; garbage does not. */
 static void test_keepalive_postponed_by_valid_frames_only(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     const uint8_t garbage[] = {1, 2, 3, 0xB2, 0xB2, 0x05, 9, 9, 9};
     fake_init(&env);
     fake_hello(&env, 400);
@@ -337,7 +337,7 @@ static void test_keepalive_postponed_by_valid_frames_only(void)
 /** Button stops all sets, keeps the session, emits EVT_BUTTON and flashes the LED. */
 static void test_button(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     fake_hello(&env, 1000);
@@ -358,7 +358,7 @@ static void test_button(void)
 /** A stop that fails twice triggers the hard reset; a single failure is retried silently. */
 static void test_stop_failure_hard_reset(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     fake_hello(&env, 1000);
     fake_start(&env, 0, 0xFFF0, DATA8, 8);
@@ -375,7 +375,7 @@ static void test_stop_failure_hard_reset(void)
 /** Asynchronous BLE failure: slot freed, EVT_SET_STOPPED sent, LED ERROR. */
 static void test_async_failure(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     fake_init(&env);
     fake_hello(&env, 1000);
@@ -402,7 +402,7 @@ static void test_async_failure(void)
  */
 static void test_update_failure_sequence(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     bc2_frame_t fr;
     const uint8_t p[8] = {3, 0xF0, 0xFF, 4, 9, 9, 9, 9};
     fake_init(&env);
@@ -449,7 +449,7 @@ static void test_update_failure_sequence(void)
 /** A failure reported for a slot that is already stopped is consumed silently. */
 static void test_failure_on_stopped_slot(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     fake_init(&env);
     fake_hello(&env, 1000);
     fake_clear(&env);
@@ -463,7 +463,7 @@ static void test_failure_on_stopped_slot(void)
 /** Parse errors turn the LED to ERROR for 2 s; BOOT and NO_HOST depend on BLE readiness. */
 static void test_led_states(void)
 {
-    fake_env_t env;
+    fake_env_t env = {0};
     uint8_t bad[6] = {BC2_SOF, 0x02, 0x02, 0x01, 0x00, 0x00};   /* wrong CRC */
     fake_init(&env);
     env.ready = false;
@@ -475,8 +475,56 @@ static void test_led_states(void)
     ASSERT_EQ(BC2_LED_NO_HOST, bc2_core_led_state(&env.core, 50 + BC2_ERROR_DISPLAY_MS));
 }
 
+/** GET_DIAG: before HELLO refused, afterwards the adapter diagnostics plus the lane counters of the shaper. */
+static void test_get_diag(void)
+{
+    fake_env_t env = {0};
+    bc2_frame_t fr;
+    memset(&env, 0, sizeof(env));
+    env.has_diag = true;
+    env.diag.last_op = BC2_DIAG_OP_START;
+    env.diag.last_rc = 0x0203;
+    env.diag.top[0] = (bc2_diag_rc_t){BC2_DIAG_OP_START, 0x0203, 7};
+    env.diag.mbuf_free_min = 9;
+    fake_init(&env);
+    fake_send(&env, BC2_MSG_GET_DIAG, NULL, 0);
+    ASSERT_ACK(&env, 0, BC2_MSG_GET_DIAG, BC2_ERR_NO_SESSION);
+    fake_hello(&env, 1000);
+    fake_clear(&env);
+    fake_send(&env, BC2_MSG_GET_DIAG, NULL, 0);
+    ASSERT_TRUE(fake_out_frame(&env, 0, &fr));
+    ASSERT_EQ(BC2_MSG_DIAG_RSP, fr.type);
+    ASSERT_EQ(BC2_DIAG_RSP_LEN, fr.len);
+    ASSERT_EQ(BC2_DIAG_OP_START, fr.payload[0]);
+    ASSERT_EQ(0x0203, fr.payload[2] | (fr.payload[3] << 8));
+    ASSERT_EQ(BC2_DIAG_OP_START, fr.payload[4]);                       /* top[0] */
+    ASSERT_EQ(7, fr.payload[7]);                                       /* top[0].count */
+    ASSERT_EQ(9, fr.payload[23]);                              /* mbuf_free_min */
+    fake_clear(&env);
+    fake_send(&env, BC2_MSG_GET_DIAG, (const uint8_t[]){1}, 1);        /* the request has no payload */
+    ASSERT_ACK(&env, 0, BC2_MSG_GET_DIAG, BC2_ERR_BAD_LENGTH);
+}
+
+/** An adapter without diagnostics still answers GET_DIAG (all zero). */
+static void test_get_diag_without_adapter_support(void)
+{
+    fake_env_t env = {0};
+    bc2_frame_t fr;
+    memset(&env, 0, sizeof(env));                 /* has_diag stays false */
+    fake_init(&env);
+    fake_hello(&env, 1000);
+    fake_clear(&env);
+    fake_send(&env, BC2_MSG_GET_DIAG, NULL, 0);
+    ASSERT_TRUE(fake_out_frame(&env, 0, &fr));
+    ASSERT_EQ(BC2_MSG_DIAG_RSP, fr.type);
+    ASSERT_EQ(0, fr.payload[0]);
+    ASSERT_EQ(0, fr.payload[23]);
+}
+
 void run_core_tests(void)
 {
+    RUN_TEST(test_get_diag);
+    RUN_TEST(test_get_diag_without_adapter_support);
     RUN_TEST(test_no_session);
     RUN_TEST(test_unknown_and_reserved_types);
     RUN_TEST(test_hello_ok);

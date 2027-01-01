@@ -28,6 +28,7 @@ static fake_call_t *record(fake_env_t *env, fake_call_kind_t kind, uint8_t set_i
     memset(c, 0, sizeof(*c));
     c->kind = kind;
     c->set_id = set_id;
+    c->at_ms = env->now_ms;
     return c;
 }
 
@@ -41,12 +42,21 @@ static bc2_status_t f_start(void *ctx, uint8_t set_id, const bc2_set_params_t *p
         c->flags = p->flags;
         c->chan_map = p->chan_map;
         c->interval_spread = p->interval_spread;
+        c->interval = p->interval;
+        c->tx_power = p->tx_power;
+        c->max_events = p->max_events;
+        c->reuse = p->reuse;
         c->data_len = p->data_len;
         memcpy(c->data, p->data, p->data_len);
     }
     if (env->start_result != BC2_OK) {
         *rc = env->error_rc;
         return env->start_result;
+    }
+    if (env->start_fail_count > 0 && (env->start_fail_data < 0 || (p->data_len > 0 && p->data[0] == env->start_fail_data))) {
+        env->start_fail_count--;
+        *rc = env->error_rc;
+        return BC2_ERR_BLE_ERROR;
     }
     *applied_tx = 9;   /* pretend the controller clamped 127 to +9 dBm */
     return BC2_OK;
@@ -91,6 +101,39 @@ static bool f_take_failure(void *ctx, uint8_t *set_id, uint8_t *reason)
     return true;
 }
 
+static bool f_take_done(void *ctx, uint8_t *lane)
+{
+    fake_env_t *env = ctx;
+    if (env->done_head == env->done_tail) {
+        return false;
+    }
+    *lane = env->done_queue[env->done_head++ % (int)sizeof(env->done_queue)];
+    return true;
+}
+
+static void f_get_diag(void *ctx, bc2_diag_t *out)
+{
+    *out = ((fake_env_t *)ctx)->diag;
+}
+
+static bool f_bench_ctrl_reset(void *ctx)
+{
+    fake_env_t *env = ctx;
+    env->bench_calls++;
+    return env->bench_result;
+}
+
+/** Operations table of the fake; take_done only when the feedback is switched on. */
+static bc2_ble_ops_t make_ble_ops(fake_env_t *env)
+{
+    return (bc2_ble_ops_t){.ctx = env, .ready = f_ready, .max_sets = f_max_sets,
+                           .device_id = f_device_id, .start = f_start, .update = f_update,
+                           .stop = f_stop, .take_failure = f_take_failure,
+                           .take_done = env->feedback ? f_take_done : NULL,
+                           .get_diag = env->has_diag ? f_get_diag : NULL,
+                           .bench_ctrl_reset = env->has_bench ? f_bench_ctrl_reset : NULL};
+}
+
 /* ---- fake bc2_io_ops_t ---- */
 
 static void f_write(void *ctx, const uint8_t *data, size_t len)
@@ -111,6 +154,8 @@ static uint32_t f_now_us(void *ctx)
 }
 
 static void f_hard_reset(void *ctx) { ((fake_env_t *)ctx)->hard_resets++; }
+static uint8_t f_breaker_resets(void *ctx) { return ((fake_env_t *)ctx)->breaker_count; }
+static void f_breaker_note(void *ctx) { ((fake_env_t *)ctx)->breaker_count++; }
 
 static bool f_write_droppable(void *ctx, const uint8_t *data, size_t len)
 {
@@ -241,16 +286,28 @@ static void g_stats(void *ctx, bc2_gatt_adapter_stats_t *out)
     env->gstats.state_lost = false;
 }
 
+static void replay_calls(fake_env_t *env);
+
 /* ---- harness helpers ---- */
 
 void fake_init_conns(fake_env_t *env, uint8_t max_conns)
 {
+    const bool feedback = env->feedback;
+    const bool has_diag = env->has_diag;
+    const bool has_bench = env->has_bench;
+    const bool bench_result = env->bench_result;
+    const bool breaker_ops = env->breaker_ops;
+    const bc2_diag_t diag = env->diag;          /* chosen by the test before the init call */
     fake_init_no_gatt(env);
     env->gatt_attached = true;
     env->max_conns = max_conns;
-    const bc2_ble_ops_t ble = {.ctx = env, .ready = f_ready, .max_sets = f_max_sets,
-                               .device_id = f_device_id, .start = f_start, .update = f_update,
-                               .stop = f_stop, .take_failure = f_take_failure};
+    env->feedback = feedback;
+    env->has_diag = has_diag;
+    env->has_bench = has_bench;
+    env->bench_result = bench_result;
+    env->breaker_ops = breaker_ops;
+    env->diag = diag;
+    const bc2_ble_ops_t ble = make_ble_ops(env);
     const bc2_gatt_ops_t gatt = {.ctx = env, .max_conns = g_max_conns, .scan_start = g_scan_start,
                                  .scan_stop = g_scan_stop, .connect = g_connect,
                                  .connect_cancel = g_connect_cancel, .terminate = g_terminate,
@@ -258,7 +315,9 @@ void fake_init_conns(fake_env_t *env, uint8_t max_conns)
                                  .write_cmd = g_write_cmd, .subscribe = g_subscribe,
                                  .poll_event = g_poll_event, .stats = g_stats};
     const bc2_io_ops_t io = {.ctx = env, .write = f_write, .write_droppable = f_write_droppable,
-                             .now_us = f_now_us, .hard_reset = f_hard_reset};
+                             .now_us = f_now_us, .hard_reset = f_hard_reset,
+                             .breaker_resets = env->breaker_ops ? f_breaker_resets : NULL,
+                             .breaker_note = env->breaker_ops ? f_breaker_note : NULL};
     bc2_core_init(&env->core, &ble, &gatt, &io);
 }
 
@@ -269,15 +328,28 @@ void fake_init(fake_env_t *env)
 
 void fake_init_no_gatt(fake_env_t *env)
 {
+    const bool feedback = env->feedback;
+    const bool has_diag = env->has_diag;
+    const bool has_bench = env->has_bench;
+    const bool bench_result = env->bench_result;
+    const bool breaker_ops = env->breaker_ops;
+    const bc2_diag_t diag = env->diag;
     memset(env, 0, sizeof(*env));
     env->ready = true;
     env->max_sets = 5;
     env->seq = 1;
-    const bc2_ble_ops_t ble = {.ctx = env, .ready = f_ready, .max_sets = f_max_sets,
-                               .device_id = f_device_id, .start = f_start, .update = f_update,
-                               .stop = f_stop, .take_failure = f_take_failure};
+    env->start_fail_data = -1;
+    env->feedback = feedback;
+    env->has_diag = has_diag;
+    env->has_bench = has_bench;
+    env->bench_result = bench_result;
+    env->breaker_ops = breaker_ops;
+    env->diag = diag;
+    const bc2_ble_ops_t ble = make_ble_ops(env);
     const bc2_io_ops_t io = {.ctx = env, .write = f_write, .now_us = f_now_us,
-                             .hard_reset = f_hard_reset};
+                             .hard_reset = f_hard_reset,
+                             .breaker_resets = env->breaker_ops ? f_breaker_resets : NULL,
+                             .breaker_note = env->breaker_ops ? f_breaker_note : NULL};
     bc2_core_init(&env->core, &ble, NULL, &io);
 }
 
@@ -363,7 +435,12 @@ void fake_send(fake_env_t *env, uint8_t type, const uint8_t *payload, uint8_t le
 
 void fake_hello(fake_env_t *env, uint16_t keepalive_ms)
 {
-    const uint8_t p[4] = {BC2_PROTO_MAJOR, 0, (uint8_t)(keepalive_ms & 0xFFu), (uint8_t)(keepalive_ms >> 8)};
+    fake_hello_minor(env, 0, keepalive_ms);
+}
+
+void fake_hello_minor(fake_env_t *env, uint8_t minor, uint16_t keepalive_ms)
+{
+    const uint8_t p[4] = {BC2_PROTO_MAJOR, minor, (uint8_t)(keepalive_ms & 0xFFu), (uint8_t)(keepalive_ms >> 8)};
     fake_send(env, BC2_MSG_HELLO, p, sizeof(p));
 }
 
@@ -402,8 +479,10 @@ bool fake_out_frame(const fake_env_t *env, int index, bc2_frame_t *fr)
 
 void fake_clear(fake_env_t *env)
 {
+    replay_calls(env);                  /* slots started before the clear must still complete */
     env->out_len = 0;
     env->call_count = 0;
+    env->due_seen = 0;
     env->gcall_count = 0;
 }
 
@@ -416,4 +495,52 @@ int fake_count_calls(const fake_env_t *env, fake_call_kind_t kind)
         }
     }
     return n;
+}
+
+void fake_complete(fake_env_t *env, uint8_t lane)
+{
+    env->done_queue[env->done_tail++ % (int)sizeof(env->done_queue)] = lane;
+}
+
+void fake_stop(fake_env_t *env, uint8_t set_id)
+{
+    fake_send(env, BC2_MSG_SET_STOP, &set_id, 1);
+}
+
+void fake_update(fake_env_t *env, uint8_t set_id, uint16_t mfr, const uint8_t *data, uint8_t len)
+{
+    uint8_t p[BC2_MAX_PAYLOAD] = {set_id, (uint8_t)(mfr & 0xFFu), (uint8_t)(mfr >> 8), len};
+    memcpy(&p[4], data, len);
+    fake_send(env, BC2_MSG_SET_UPDATE, p, (uint8_t)(4u + len));
+}
+
+/** Arm / disarm the simulated completions from the calls recorded since the last replay. */
+static void replay_calls(fake_env_t *env)
+{
+    for (; env->due_seen < env->call_count; env->due_seen++) {
+        const fake_call_t *c = &env->calls[env->due_seen];
+        if (c->set_id >= BC2_SHAPER_MAX_LANES) {
+            continue;
+        }
+        if (c->kind == CALL_START) {
+            env->due_ms[c->set_id] = c->max_events > 0 ? c->at_ms + (uint32_t)c->max_events * 20u : 0u;
+        } else if (c->kind == CALL_STOP) {
+            env->due_ms[c->set_id] = 0;
+        }
+    }
+}
+
+void fake_advance(fake_env_t *env, uint32_t ms, bool autocomplete)
+{
+    const uint32_t end = env->now_ms + ms;
+    while (env->now_ms < end) {
+        replay_calls(env);
+        fake_tick(env, env->now_ms + 5u);
+        for (uint8_t lane = 0; autocomplete && lane < BC2_SHAPER_MAX_LANES; lane++) {
+            if (env->due_ms[lane] != 0 && env->due_ms[lane] <= env->now_ms) {
+                env->due_ms[lane] = 0;
+                fake_complete(env, lane);
+            }
+        }
+    }
 }

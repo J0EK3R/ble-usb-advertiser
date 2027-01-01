@@ -26,6 +26,15 @@ static uint8_t max_sets(const bc2_core_t *core)
     return n > BC2_CORE_MAX_SETS ? (uint8_t)BC2_CORE_MAX_SETS : n;
 }
 
+/**
+ * Number of accepted set_ids for the current session: all virtual sets for a host that announced protocol 1.3,
+ * otherwise only the physical sets (older hosts keep BAD_PARAM for the higher ids).
+ */
+static uint8_t max_virtual(const bc2_core_t *core)
+{
+    return core->session_minor >= BC2_PROTO_MINOR_SHAPER ? (uint8_t)BC2_CORE_MAX_SETS : max_sets(core);
+}
+
 /** Serialize and send a frame; transport errors are ignored (safety never depends on the host). */
 static void send_frame(bc2_core_t *core, const bc2_frame_t *frame)
 {
@@ -89,25 +98,56 @@ static uint16_t active_mask(const bc2_core_t *core)
 }
 
 /**
- * Stop one running set. A failed stop is retried once; if the controller may still be
- * advertising the chip is reset, because silence is more important than the session.
+ * Settle what the shaper asked for after a call: chip resets (a stop failed twice), the "shaped" tuning value
+ * and virtual sets that the shaper dropped itself (reported as EVT_SET_STOPPED).
  */
-static void stop_set(bc2_core_t *core, uint8_t set_id)
+static void settle_shaper(bc2_core_t *core, uint32_t now_ms)
 {
-    if (!core->ble.stop(core->ble.ctx, set_id) && !core->ble.stop(core->ble.ctx, set_id)) {
+    while (bc2_shaper_take_reset(&core->shaper)) {
         core->io.hard_reset(core->io.ctx);
     }
-    core->slots[set_id].running = false;
-}
-
-/** Stop every running set. */
-static void stop_all(bc2_core_t *core)
-{
-    for (uint8_t i = 0; i < BC2_CORE_MAX_SETS; i++) {
-        if (core->slots[i].running) {
-            stop_set(core, i);
+    while (bc2_shaper_take_breaker_reset(&core->shaper)) {
+        const uint8_t done = core->io.breaker_resets != NULL ? core->io.breaker_resets(core->io.ctx) : 0u;
+        if (done >= BC2_BREAKER_MAX_RESETS) {
+            core->breaker_suspended = true;       /* reset loop guard: stay up, the lane stays backed off */
+            continue;
+        }
+        if (core->io.breaker_note != NULL) {
+            core->io.breaker_note(core->io.ctx);
+        }
+        core->io.hard_reset(core->io.ctx);
+    }
+    core->tuning.shaper_state = bc2_shaper_shaped(&core->shaper) ? 1u : 0u;
+    int dropped;
+    while ((dropped = bc2_shaper_take_dropped(&core->shaper)) >= 0) {
+        if (core->slots[dropped].running) {
+            core->slots[dropped].running = false;
+            bc2_frame_t evt;
+            bc2_encode_evt_set_stopped(&evt, (uint8_t)dropped, BC2_STOP_BLE_ERROR);
+            send_frame(core, &evt);
+            flag_error(core, now_ms);
         }
     }
+}
+
+/** Run the scheduler and settle its side effects; called after every request and every tick. */
+static void pump_shaper(bc2_core_t *core, uint32_t now_ms)
+{
+    bc2_shaper_service(&core->shaper, &core->tuning, now_ms);
+    settle_shaper(core, now_ms);
+}
+
+/**
+ * Stop every set at once (all lanes, pending stops included). A failed stop is retried once; if the controller
+ * may still be advertising the chip is reset, because silence is more important than the session.
+ */
+static void stop_all(bc2_core_t *core, uint32_t now_ms)
+{
+    bc2_shaper_stop_all(&core->shaper);
+    for (uint8_t i = 0; i < BC2_CORE_MAX_SETS; i++) {
+        core->slots[i].running = false;
+    }
+    settle_shaper(core, now_ms);
 }
 
 /** True for the request types a host may send (everything else is UNKNOWN_CMD). */
@@ -122,6 +162,7 @@ static bool is_known_request(uint8_t type)
     case BC2_MSG_STOP_ALL:
     case BC2_MSG_GET_STATUS:
     case BC2_MSG_GET_STATS:
+    case BC2_MSG_GET_DIAG:
     case BC2_MSG_GET_TUNING:
     case BC2_MSG_SET_TUNING:
         return true;
@@ -162,11 +203,12 @@ static void handle_hello(bc2_core_t *core, const bc2_frame_t *fr, uint32_t now_m
         return;
     }
     bc2_gatt_session_reset(&core->gatt, now_ms);        /* links and scan end with the old session */
-    stop_all(core);                                     /* HELLO always starts from silence */
+    stop_all(core, now_ms);                             /* HELLO always starts from silence */
     memset(core->slots, 0, sizeof(core->slots));
     core->framer.parse_errors = 0;
     core->seen_parse_errors = 0;
-    core->tuning = (bc2_tuning_t){.chan_map = BC2_TUNE_CHAN_MAP_DEFAULT};   /* tuning is volatile: HELLO restores the defaults */
+    core->tuning = bc2_tuning_defaults();               /* tuning is volatile: HELLO restores the defaults */
+    core->session_minor = req.proto_minor;              /* gates the 1.3 behaviour (virtual set ids, extended responses) */
     memset(&core->stats, 0, sizeof(core->stats));
     core->session = true;
     core->timed_out = false;
@@ -183,7 +225,11 @@ static void handle_hello(bc2_core_t *core, const bc2_frame_t *fr, uint32_t now_m
                            .gatt_flags = bc2_gatt_flags(&core->gatt),
                            .max_conns = bc2_gatt_max_conns(&core->gatt),
                            .max_value_len = BC2_GATT_MAX_VALUE, .max_scan_data = BC2_GATT_MAX_SCAN_DATA,
-                           .failsafe_slots = bc2_gatt_present(&core->gatt) ? BC2_GATT_FAILSAFE_SLOTS : 0u};
+                           .failsafe_slots = bc2_gatt_present(&core->gatt) ? BC2_GATT_FAILSAFE_SLOTS : 0u,
+                           .extended = req.proto_minor >= BC2_PROTO_MINOR_SHAPER,
+                           .shaper_flags = (uint8_t)(BC2_SHAPER_FLAG_VIRTUAL_SETS |
+                                                     (core->ble.take_done != NULL ? BC2_SHAPER_FLAG_FEEDBACK : 0u)),
+                           .max_virtual_sets = (uint8_t)BC2_CORE_MAX_SETS, .physical_sets = max_sets(core)};
     core->ble.device_id(core->ble.ctx, rsp.device_id);
     bc2_frame_t out;
     bc2_encode_hello_rsp(&out, fr->seq, &rsp);
@@ -206,7 +252,7 @@ static void handle_set_start(bc2_core_t *core, const bc2_frame_t *fr, uint32_t n
 {
     bc2_req_set_start_t req;
     bc2_status_t st = bc2_decode_set_start(fr, &req);
-    if (st == BC2_OK && req.set_id >= max_sets(core)) {
+    if (st == BC2_OK && req.set_id >= max_virtual(core)) {
         st = BC2_ERR_BAD_PARAM;
     }
     if (st == BC2_OK && core->slots[req.set_id].running) {
@@ -224,7 +270,7 @@ static void handle_set_start(bc2_core_t *core, const bc2_frame_t *fr, uint32_t n
                                      .interval_spread = core->tuning.interval_spread};
     int8_t applied_tx = req.tx_power;
     uint16_t rc = 0;
-    st = core->ble.start(core->ble.ctx, req.set_id, &params, &applied_tx, &rc);
+    st = bc2_shaper_start(&core->shaper, req.set_id, &params, &core->tuning, &applied_tx, &rc, now_ms);
     if (st != BC2_OK) {
         core->stats.ble_errors++;
         if (st == BC2_ERR_BLE_ERROR || st == BC2_ERR_NO_RESOURCES) {
@@ -246,29 +292,7 @@ static void handle_set_start(bc2_core_t *core, const bc2_frame_t *fr, uint32_t n
     core->stats.set_starts++;
     const uint8_t tx = (uint8_t)applied_tx;
     send_ack(core, fr->seq, fr->type, BC2_OK, &tx, 1);
-}
-
-/**
- * Tuning update mode 1: instead of changing the data in place the set is stopped and started again with the new data
- * and the parameters it was started with (the effect of a controller that refuses in-place changes).
- */
-static bc2_status_t restart_with_data(bc2_core_t *core, uint8_t set_id, uint16_t mfr_id, const uint8_t *data,
-                                      uint8_t len, uint16_t *rc)
-{
-    const bc2_slot_t *slot = &core->slots[set_id];
-    const bc2_set_params_t params = {.flags = slot->flags, .interval = slot->interval, .tx_power = slot->tx_power,
-                                     .mfr_id = mfr_id, .data_len = len, .data = data,
-                                     .chan_map = core->tuning.chan_map,
-                                     .interval_spread = core->tuning.interval_spread};
-    if (!core->ble.stop(core->ble.ctx, set_id)) {
-        core->io.hard_reset(core->io.ctx);       /* may still be advertising: silence first, like stop_set() */
-    }
-    int8_t applied = slot->tx_power;
-    const bc2_status_t st = core->ble.start(core->ble.ctx, set_id, &params, &applied, rc);
-    if (st != BC2_OK) {
-        core->slots[set_id].running = false;     /* the set is gone: keep PONG truthful */
-    }
-    return st;
+    pump_shaper(core, now_ms);                           /* shaped mode: the first slots start right after the ACK */
 }
 
 /** SET_UPDATE: in-place data change of a running set; ACK carries the processing time. */
@@ -276,7 +300,7 @@ static void handle_set_update(bc2_core_t *core, const bc2_frame_t *fr, uint32_t 
 {
     bc2_req_set_update_t req;
     bc2_status_t st = bc2_decode_set_update(fr, &req);
-    if (st == BC2_OK && (req.set_id >= max_sets(core) || !core->slots[req.set_id].running)) {
+    if (st == BC2_OK && (req.set_id >= BC2_CORE_MAX_SETS || !core->slots[req.set_id].running)) {
         st = BC2_ERR_SET_NOT_FOUND;
     }
     if (st == BC2_OK && req.data_len > bc2_max_data_len(core->slots[req.set_id].flags)) {
@@ -288,9 +312,9 @@ static void handle_set_update(bc2_core_t *core, const bc2_frame_t *fr, uint32_t 
     }
 
     uint16_t rc = 0;
-    st = core->tuning.update_mode == 1u ? restart_with_data(core, req.set_id, req.mfr_id, req.data, req.data_len, &rc)
-                                        : core->ble.update(core->ble.ctx, req.set_id, req.mfr_id, req.data, req.data_len, &rc);
+    st = bc2_shaper_update(&core->shaper, req.set_id, req.mfr_id, req.data, req.data_len, &core->tuning, &rc, now_ms);
     if (st != BC2_OK) {
+        core->slots[req.set_id].running = core->shaper.vs[req.set_id].active && !core->shaper.vs[req.set_id].stopping;
         core->stats.ble_errors++;
         flag_error(core, now_ms);
         const uint8_t rc_le[2] = {(uint8_t)(rc & 0xFFu), (uint8_t)(rc >> 8)};
@@ -314,20 +338,26 @@ static void handle_set_update(bc2_core_t *core, const bc2_frame_t *fr, uint32_t 
     const uint8_t extra[4] = {(uint8_t)(dt & 0xFFu), (uint8_t)((dt >> 8) & 0xFFu),
                               (uint8_t)((dt >> 16) & 0xFFu), (uint8_t)(dt >> 24)};
     send_ack(core, fr->seq, fr->type, BC2_OK, extra, sizeof(extra));
+    pump_shaper(core, now_ms);                           /* shaped mode: a changed value is served with priority */
 }
 
-/** SET_STOP: stop one set. */
-static void handle_set_stop(bc2_core_t *core, const bc2_frame_t *fr)
+/** SET_STOP: stop one set (direct: at once, shaped: the last data is flushed first, the host sees it stopped). */
+static void handle_set_stop(bc2_core_t *core, const bc2_frame_t *fr, uint32_t now_ms)
 {
     uint8_t id = 0;
     bc2_status_t st = bc2_decode_set_id(fr, &id);
-    if (st == BC2_OK && (id >= max_sets(core) || !core->slots[id].running)) {
+    if (st == BC2_OK && (id >= BC2_CORE_MAX_SETS || !core->slots[id].running)) {
         st = BC2_ERR_SET_NOT_FOUND;
     }
     if (st == BC2_OK) {
-        stop_set(core, id);
+        bc2_shaper_stop(&core->shaper, id, &core->tuning, now_ms);
+        core->slots[id].running = false;
+        settle_shaper(core, now_ms);
     }
     send_ack(core, fr->seq, fr->type, st, NULL, 0);
+    if (st == BC2_OK) {
+        pump_shaper(core, now_ms);
+    }
 }
 
 /** GET_STATUS: summary (PONG) or one set (SET_STATUS_RSP). */
@@ -372,6 +402,7 @@ static void handle_get_stats(bc2_core_t *core, const bc2_frame_t *fr, uint32_t n
     bc2_stats_t out = core->stats;
     out.uptime_ms = now_ms;
     out.gatt_drops = (uint32_t)core->gatt.dropped_scan + core->gatt.dropped_notify;
+    out.extended = core->session_minor >= BC2_PROTO_MINOR_SHAPER;      /* 1.3 hosts get the shaper counters */
     bc2_frame_t frame;
     bc2_encode_stats(&frame, fr->seq, &out);
     send_frame(core, &frame);
@@ -380,13 +411,39 @@ static void handle_get_stats(bc2_core_t *core, const bc2_frame_t *fr, uint32_t n
     }
 }
 
+/** GET_DIAG: adapter diagnostics plus the lane counters of the shaper (an adapter without diagnostics answers zeros). */
+static void handle_get_diag(bc2_core_t *core, const bc2_frame_t *fr)
+{
+    const bc2_status_t st = bc2_decode_empty(fr);
+    if (st != BC2_OK) {
+        send_ack(core, fr->seq, fr->type, st, NULL, 0);
+        return;
+    }
+    bc2_diag_t diag;
+    memset(&diag, 0, sizeof(diag));
+    if (core->ble.get_diag != NULL) {
+        core->ble.get_diag(core->ble.ctx, &diag);
+    }
+    bc2_shaper_fill_diag(&core->shaper, &diag);
+    diag.breaker_resets = core->io.breaker_resets != NULL ? core->io.breaker_resets(core->io.ctx) : 0u;
+    diag.breaker_suspended = core->breaker_suspended ? 1u : 0u;
+    if (core->io.platform_diag != NULL) {
+        core->io.platform_diag(core->io.ctx, &diag);
+    }
+    bc2_frame_t frame;
+    bc2_encode_diag(&frame, fr->seq, &diag);
+    send_frame(core, &frame);
+}
+
 /** GET_TUNING: ACK extra = key u8, value i32. */
 static void handle_get_tuning(bc2_core_t *core, const bc2_frame_t *fr)
 {
     uint8_t key = 0;
     int32_t value = 0;
     bc2_status_t st = bc2_decode_get_tuning(fr, &key);
-    if (st == BC2_OK) {
+    if (st == BC2_OK && key == BC2_TUNE_BENCH_CTRL_RESET) {
+        st = core->ble.bench_ctrl_reset != NULL ? BC2_OK : BC2_ERR_BAD_PARAM;   /* a trigger: always reads 0 */
+    } else if (st == BC2_OK) {
         st = bc2_tuning_get(&core->tuning, key, &value);
     }
     const uint32_t v = (uint32_t)value;
@@ -395,13 +452,30 @@ static void handle_get_tuning(bc2_core_t *core, const bc2_frame_t *fr)
     send_ack(core, fr->seq, fr->type, st, extra, st == BC2_OK ? sizeof(extra) : 0u);
 }
 
+/**
+ * Tuning key BENCH_CTRL_RESET: value 1 resets the BLE controller now (bench tests with real hubs), value 0 does nothing.
+ * BAD_PARAM for other values or an adapter without the hook, BUSY if no reset could start (host not synced, one already running).
+ */
+static bc2_status_t bench_ctrl_reset(bc2_core_t *core, int32_t value)
+{
+    if (core->ble.bench_ctrl_reset == NULL || (value != 0 && value != 1)) {
+        return BC2_ERR_BAD_PARAM;
+    }
+    if (value == 1 && !core->ble.bench_ctrl_reset(core->ble.ctx)) {
+        return BC2_ERR_BUSY;
+    }
+    return BC2_OK;
+}
+
 /** SET_TUNING: range check, then take over; ACK extra = key u8, applied value i32. */
 static void handle_set_tuning(bc2_core_t *core, const bc2_frame_t *fr)
 {
     uint8_t key = 0;
     int32_t value = 0;
     bc2_status_t st = bc2_decode_set_tuning(fr, &key, &value);
-    if (st == BC2_OK) {
+    if (st == BC2_OK && key == BC2_TUNE_BENCH_CTRL_RESET) {
+        st = bench_ctrl_reset(core, value);
+    } else if (st == BC2_OK) {
         st = bc2_tuning_apply(&core->tuning, key, value);
     }
     const uint32_t v = (uint32_t)value;
@@ -450,18 +524,21 @@ static void handle_frame(bc2_core_t *core, const bc2_frame_t *fr, uint32_t now_m
         handle_set_update(core, fr, now_ms, t0_us);
         break;
     case BC2_MSG_SET_STOP:
-        handle_set_stop(core, fr);
+        handle_set_stop(core, fr, now_ms);
         break;
     case BC2_MSG_STOP_ALL: {
         const bc2_status_t st = bc2_decode_empty(fr);
         if (st == BC2_OK) {
-            stop_all(core);
+            stop_all(core, now_ms);
         }
         send_ack(core, fr->seq, fr->type, st, NULL, 0);
         break;
     }
     case BC2_MSG_GET_STATS:
         handle_get_stats(core, fr, now_ms);
+        break;
+    case BC2_MSG_GET_DIAG:
+        handle_get_diag(core, fr);
         break;
     case BC2_MSG_GET_TUNING:
         handle_get_tuning(core, fr);
@@ -486,6 +563,7 @@ void bc2_core_init(bc2_core_t *core, const bc2_ble_ops_t *ble, const bc2_gatt_op
     core->io = *io;
     const bc2_gatt_out_t out = {.ctx = core, .send = gatt_send, .hard_reset = gatt_hard_reset};
     bc2_gatt_init(&core->gatt, gatt, &out);
+    bc2_shaper_init(&core->shaper, &core->ble, &core->stats);
     core->keepalive_ms = BC2_KEEPALIVE_DEFAULT_MS;
     bc2_framer_init(&core->framer);
 }
@@ -512,34 +590,42 @@ void bc2_core_tick(bc2_core_t *core, uint32_t now_ms)
     bc2_gatt_tick(&core->gatt, now_ms);
 
     /* Sets that failed on their own (restart after a connection attempt etc.) */
-    uint8_t id = 0;
+    uint8_t lane = 0;
     uint8_t reason = 0;
-    while (core->ble.take_failure(core->ble.ctx, &id, &reason)) {
-        if (id < BC2_CORE_MAX_SETS && core->slots[id].running) {
+    while (core->ble.take_failure(core->ble.ctx, &lane, &reason)) {
+        const int id = bc2_shaper_on_failure(&core->shaper, lane, reason);   /* lane -> virtual set */
+        if (id >= 0 && core->slots[id].running) {
             core->slots[id].running = false;
             bc2_frame_t evt;
-            bc2_encode_evt_set_stopped(&evt, id, reason);
+            bc2_encode_evt_set_stopped(&evt, (uint8_t)id, reason);
             send_frame(core, &evt);
             flag_error(core, now_ms);
         }
     }
+    settle_shaper(core, now_ms);
 
     /* Keep-alive: no valid frame for keepalive_ms ends the session and silences everything. */
     if (core->session && (uint32_t)(now_ms - core->last_rx_ms) >= core->keepalive_ms) {
         bc2_gatt_safety_stop(&core->gatt, now_ms, BC2_REASON_SAFETY);   /* motors first: links, scan ... */
-        stop_all(core);                                      /* ... then the advertising sets */
+        stop_all(core, now_ms);                              /* ... then the advertising sets */
         core->session = false;
         core->timed_out = true;
         bc2_frame_t evt;
         bc2_encode_evt_timeout(&evt, core->keepalive_ms);
         send_frame(core, &evt);
     }
+    pump_shaper(core, now_ms);                               /* completions, deadlines, next slots */
+}
+
+uint32_t bc2_core_tick_period_ms(const bc2_core_t *core)
+{
+    return bc2_shaper_shaped(&core->shaper) ? 5u : 20u;
 }
 
 void bc2_core_on_button(bc2_core_t *core, uint32_t now_ms)
 {
     bc2_gatt_safety_stop(&core->gatt, now_ms, BC2_REASON_SAFETY);
-    stop_all(core);                                          /* session is kept on purpose */
+    stop_all(core, now_ms);                                  /* session is kept on purpose */
     core->button_active = true;
     core->button_until_ms = now_ms + BC2_BUTTON_DISPLAY_MS;
     bc2_frame_t evt;
