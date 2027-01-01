@@ -76,6 +76,12 @@ A release is a tag `vX.Y.Z` that matches `BC2_FW_MAJOR/MINOR/PATCH` in
 - `bc2adv.py`
 - `SHA256SUMS.txt`
 
+The version has a single source: `CMakeLists.txt` parses the three constants into `PROJECT_VER`, so the application
+descriptor of the image (`esp_app_desc_t.version`, file offset 0x10030 in the merged image) holds the plain `X.Y.Z`,
+independent of git and tags. The configure step fails if a constant is missing and reruns when the header changes.
+`python3 tools/check_image_version.py build/bc2-usb-advertiser-merged.bin` verifies an image against the header; CI runs
+it after the merge step.
+
 ## Design notes: GATT central
 
 - `bc2_gatt` (pure C) is driven by requests (`bc2_gatt_handle_request`), adapter events (`bc2_gatt_pump`) and time
