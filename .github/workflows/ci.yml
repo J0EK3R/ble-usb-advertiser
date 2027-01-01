@@ -40,6 +40,9 @@ jobs:
           esp_idf_version: ${{ env.IDF_VERSION }}
           target: esp32s3
           command: bash -c "cd build && esptool.py --chip esp32s3 merge_bin -o bc2-usb-advertiser-merged.bin @flash_args"
+      - name: Check the image version against the header
+        # The descriptor must carry the plain version of BC2_FW_MAJOR/MINOR/PATCH (same check locally).
+        run: python3 tools/check_image_version.py build/bc2-usb-advertiser-merged.bin
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
